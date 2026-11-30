@@ -1,0 +1,5 @@
+/* Use SillyTavern's drawer, checkbox, font and colors without changing its theme. */
+#chat-safe-settings .inline-drawer-content { padding: 0.4em 0.2em; }
+#chat-safe-settings .checkbox_label { margin: 0.25em 0 0.6em; }
+#chat-safe-settings p { font-size: 0.9em; line-height: 1.5; margin: 0.5em 0; }
+#chat-safe-settings small { display: block; line-height: 1.5; opacity: 0.7; margin-top: 0.75em; }

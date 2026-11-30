@@ -1,0 +1,12 @@
+{
+    "display_name": "챗 세이프 · Chat Safe",
+    "loading_order": 1,
+    "requires": [],
+    "optional": [],
+    "js": "index.js",
+    "css": "style.css",
+    "author": "foreverharibo-boop",
+    "version": "1.0.0",
+    "homePage": "https://github.com/foreverharibo-boop/chat-safe",
+    "hooks": { "activate": "init", "disable": "dispose", "delete": "dispose" }
+}
