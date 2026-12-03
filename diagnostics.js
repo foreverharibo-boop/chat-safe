@@ -1,7 +1,7 @@
 // Only explicit diagnostic fields leave this module. Reports never include request
 // bodies, chat text, filenames, identity values, revision tokens, headers or server messages.
-export const DIAGNOSTICS_VERSION = '1.1.1';
-const codes = new Set(['INVALID_BODY', 'READ_FAILED', 'INVALID_CHAT', 'INVALID_HEADER', 'CHAT_SHRANK', 'STALE_CHAT', 'RELOAD_REQUIRED', 'CHAT_ID_MISMATCH', 'INVALID_PATH', 'UNAUTHORIZED', 'BACKUP_FAILED', 'PROTECTION_FAILED', 'DESTINATION_EXISTS', 'NETWORK_ERROR', 'HTTP_ERROR', 'INVALID_RESPONSE']);
+export const DIAGNOSTICS_VERSION = '1.1.2';
+const codes = new Set(['INVALID_BODY', 'READ_FAILED', 'INVALID_CHAT', 'INVALID_HEADER', 'CHAT_SHRANK', 'STALE_CHAT', 'RELOAD_REQUIRED', 'CHAT_ID_MISMATCH', 'INVALID_PATH', 'UNAUTHORIZED', 'BACKUP_FAILED', 'PROTECTION_FAILED', 'DESTINATION_EXISTS', 'NETWORK_ERROR', 'HTTP_ERROR', 'INVALID_RESPONSE', 'CHAT_LOADING']);
 function identityState(value, group) {
     if (group) return 'not-applicable';
     if (value === undefined || value === null || value === '') return 'missing';
@@ -72,6 +72,7 @@ export function createDiagnostics(getContext, getCurrentKey, changed = () => {})
                 ...(!read ? {
                     incomingMessageCount: Array.isArray(body.chat) ? Math.max(0, body.chat.length - (group ? 0 : 1)) : null,
                     incomingIdentity: identityState(incoming, group),
+                    incomingMetadataKeyCount: !group && body.chat?.[0]?.chat_metadata && typeof body.chat[0].chat_metadata === 'object' ? Object.keys(body.chat[0].chat_metadata).length : null,
                     identityComparedWithLastRead: comparison(previous, incoming, group),
                 } : {}),
             });
@@ -89,6 +90,11 @@ export function createDiagnostics(getContext, getCurrentKey, changed = () => {})
             changed();
         },
         saved(request) { append(request, 'save-ok'); changed(); },
+        deferred(request) { append(request, 'empty-save-waiting-for-read'); changed(); },
+        skipped(request, count) {
+            append(request, 'loading-empty-save-skipped', { saved: false, loadedMessageCount: count });
+            changed();
+        },
         failed(request, code, status, diagnostic) {
             finishRead(request);
             const error = append(request, 'failed', {

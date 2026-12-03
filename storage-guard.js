@@ -6,6 +6,7 @@ export function installStorageGuard(onChange = () => {}) {
   if (window.__chatSafeStorage) return window.__chatSafeStorage;
   const original = window.fetch;
   const baselines = new Map(), failed = new Set();
+  const loading = new Map();
   let disposed = false, pending = null, server = null, lastMessage = '', notices = 0;
   const getContext = () => window.SillyTavern?.getContext?.();
   const diagnostics = createDiagnostics(getContext, currentKey, () => onChange(api.status()));
@@ -31,6 +32,36 @@ export function installStorageGuard(onChange = () => {}) {
     return new Response(JSON.stringify({ error: 'chat_safe', code, message }), { status: 409, headers: { 'Content-Type': 'application/json' } });
   }
   function notifyFailure(message) { changed(message); }
+  function beginRead(key) {
+    const active = loading.get(key) || new Set();
+    for (const other of active) other.superseded = true;
+    let resolve;
+    const ticket = { superseded: false, promise: new Promise(done => { resolve = done; }) };
+    let settled = false;
+    const timer = setTimeout(() => ticket.finish(false), 30000);
+    timer.unref?.();
+    ticket.finish = ready => {
+      if (settled) return;
+      settled = true; clearTimeout(timer);
+      active.delete(ticket);
+      if (loading.get(key) === active && !active.size) loading.delete(key);
+      resolve(ready && !ticket.superseded);
+    };
+    active.add(ticket); loading.set(key, active);
+    return ticket;
+  }
+  function emptyLoadingSave(key, body, group) {
+    // Only a completely empty header captured while this exact room is loading.
+    // Nonempty messages, identity values and metadata edits always use normal protection.
+    const ctx = getContext(), active = loading.get(key);
+    const metadata = body.chat?.[0]?.chat_metadata;
+    if (group || active?.size !== 1 || currentKey(ctx) !== key || ctx?.chat?.length !== 0
+      || !Array.isArray(body.chat) || body.chat.length !== 1
+      || !metadata || typeof metadata !== 'object' || Array.isArray(metadata)
+      || Object.keys(metadata).length !== 0) return null;
+    const ticket = active.values().next().value;
+    return ticket.superseded ? null : ticket;
+  }
   const guarded = async function(input, init) {
     let request, url;
     try { request = new Request(input, init); url = new URL(request.url); }
@@ -42,9 +73,28 @@ export function installStorageGuard(onChange = () => {}) {
     const key = keyFor(url.pathname, body), group = url.pathname.includes('/group/'), read = url.pathname.endsWith('/get');
     const baseline = baselines.get(key);
     const trace = observe('start', key, read, group, body, baseline);
+    const readTicket = read ? beginRead(key) : null;
     if (!read) {
       if (failed.has(key)) return rejected('READ_FAILED', '읽기에 실패한 방의 저장을 막았습니다. 채팅을 정상적으로 다시 불러와 주세요.', trace);
       if (!valid(body.chat, group)) return rejected('INVALID_CHAT', '올바르지 않은 채팅 저장을 막았습니다.', trace);
+      const loadingTicket = emptyLoadingSave(key, body, group);
+      if (loadingTicket) {
+        observe('deferred', trace);
+        const ready = await loadingTicket.promise;
+        const loaded = baselines.get(key), ctx = getContext();
+        if (ready && !disposed && !failed.has(key) && currentKey(ctx) === key
+          && loaded?.count > 0 && sameMessages(ctx?.chat, loaded.data)) {
+          // Acknowledge a discarded empty snapshot, NOT a completed write. Never
+          // replay it, replace its payload, change the save revision or touch disk.
+          observe('skipped', trace, loaded.count);
+          lastMessage = `채팅 ${loaded.count}개를 불러오는 중 발생한 빈 저장 요청을 생략했습니다. 기존 대화는 변경하지 않았습니다.`;
+          changed();
+          return new Response(JSON.stringify({ ok: true, saved: false, skipped: true, reason: 'LOADING_EMPTY_SAVE_SKIPPED' }), {
+            status: 200, headers: { 'Content-Type': 'application/json', 'X-Chat-Safe-Skipped': 'loading-empty-save' },
+          });
+        }
+        return rejected('CHAT_LOADING', '채팅 불러오기 완료를 확인하지 못해 빈 저장 요청을 차단했습니다. 기존 파일은 변경하지 않았습니다.', trace);
+      }
       // With a server companion, a reduction gets a bound, one-use approval token.
       if (!baseline?.revision && baseline && rows(body.chat, group).length < baseline.count) {
         return rejected('CHAT_SHRANK', '대화가 줄어드는 저장을 막았습니다. 의도한 삭제를 확인하려면 서버 보호를 설치해 주세요.', trace);
@@ -55,10 +105,11 @@ export function installStorageGuard(onChange = () => {}) {
     const retryRequest = !read ? request.clone() : null;
     let response;
     try { response = await Reflect.apply(original, this, [request]); }
-    catch (error) { observe('failed', trace, 'NETWORK_ERROR', null); if (read) failed.add(key); notifyFailure('채팅 연결이 끊겼습니다. 읽기 실패 뒤의 자동 저장을 차단합니다.'); throw error; }
+    catch (error) { readTicket?.finish(false); observe('failed', trace, 'NETWORK_ERROR', null); if (read) failed.add(key); notifyFailure('채팅 연결이 끊겼습니다. 읽기 실패 뒤의 자동 저장을 차단합니다.'); throw error; }
     observe('headers', trace, response);
     const revision = response.headers.get('X-Chat-Safe-Revision');
     if (!response.ok) {
+      readTicket?.finish(false);
       if (read) failed.add(key);
       let error;
       try { error = await response.clone().json(); } catch (_) {}
@@ -74,10 +125,11 @@ export function installStorageGuard(onChange = () => {}) {
       response.json = async () => {
         let data;
         try { data = await json(); }
-        catch (error) { observe('failed', trace, 'INVALID_RESPONSE', response.status); failed.add(key); changed('채팅 응답을 읽지 못해 자동 초기화를 막았습니다.'); throw error; }
+        catch (error) { readTicket?.finish(false); observe('failed', trace, 'INVALID_RESPONSE', response.status); failed.add(key); changed('채팅 응답을 읽지 못해 자동 초기화를 막았습니다.'); throw error; }
         // Old ST uses {} for a nonexistent chat. Never accept it after seeing a populated chat.
         const legacyEmpty = data && !Array.isArray(data) && Object.keys(data).length === 0;
         if ((!valid(data, group) && !legacyEmpty) || ((legacyEmpty || data.length === 0) && baseline?.count > 0)) {
+          readTicket?.finish(false);
           observe('failed', trace, 'INVALID_RESPONSE', response.status);
           failed.add(key); changed('기존 대화가 빈 응답으로 바뀌었습니다. 첫 인사로 덮어쓰지 않도록 저장을 막았습니다.');
           throw new Error('CHAT_SAFE_READ_FAILED');
@@ -88,9 +140,11 @@ export function installStorageGuard(onChange = () => {}) {
         const record = { count, revision, data: legacyEmpty ? [] : rows(data, group) };
         if (!baselines.has(key)) baselines.set(key, record);
         setTimeout(() => {
-          if (disposed) return;
+          if (disposed) { readTicket?.finish(false); return; }
           const ctx = getContext();
-          if (currentKey(ctx) === key && sameMessages(ctx?.chat, record.data)) baselines.set(key, record);
+          const loaded = currentKey(ctx) === key && sameMessages(ctx?.chat, record.data);
+          if (loaded) baselines.set(key, record);
+          readTicket?.finish(loaded && count > 0);
         }, 0);
         if (count > 0 || !baseline?.count) failed.delete(key);
         return data;
@@ -179,7 +233,13 @@ export function installStorageGuard(onChange = () => {}) {
         container.append(button);
       }
     },
-    dispose() { disposed = true; if (window.fetch === guarded) window.fetch = original; delete window.__chatSafeStorage; },
+    dispose() {
+      disposed = true;
+      for (const tickets of loading.values()) for (const ticket of tickets) ticket.finish(false);
+      loading.clear();
+      if (window.fetch === guarded) window.fetch = original;
+      delete window.__chatSafeStorage;
+    },
   };
   window.fetch = guarded;
   return api;

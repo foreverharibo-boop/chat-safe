@@ -6,7 +6,7 @@
     "js": "index.js",
     "css": "style.css",
     "author": "foreverharibo-boop",
-    "version": "1.1.1",
+    "version": "1.1.2",
     "homePage": "https://github.com/foreverharibo-boop/chat-safe",
     "hooks": { "activate": "init", "disable": "dispose", "delete": "dispose" }
 }
