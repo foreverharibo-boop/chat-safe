@@ -1,7 +1,7 @@
 // Only explicit diagnostic fields leave this module. Reports never include request
 // bodies, chat text, chat filenames, identity values, revision tokens, headers or server messages.
 import { metadataRelation } from './metadata-compare.js';
-export const DIAGNOSTICS_VERSION = '1.1.4';
+export const DIAGNOSTICS_VERSION = '1.1.5';
 // Stack traces may contain hostnames, query credentials or local paths. Export
 // only same-origin SillyTavern JavaScript paths and numeric source locations.
 export function sanitizeCallers(stack, origin) {
@@ -141,8 +141,11 @@ export function createDiagnostics(getContext, getCurrentKey, changed = () => {})
         metadataChecked(request, relation) {
             append(request, 'empty-save-metadata-checked', { metadataComparedWithBaseline: relation });
         },
-        skipped(request, count, stale = false) {
-            append(request, stale ? 'stale-empty-save-skipped' : 'loading-empty-save-skipped', { saved: false, loadedMessageCount: count });
+        skipped(request, count, stale = false, transient = false) {
+            append(request, transient ? 'loading-transient-save-skipped' : stale ? 'stale-empty-save-skipped' : 'loading-empty-save-skipped', {
+                saved: false, loadedMessageCount: count,
+                ...(transient ? { transientMetadataDiscarded: true } : {}),
+            });
             changed();
         },
         failed(request, code, status, diagnostic) {

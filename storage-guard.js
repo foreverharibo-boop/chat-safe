@@ -51,23 +51,24 @@ export function installStorageGuard(onChange = () => {}) {
     active.add(ticket); loading.set(key, active);
     return ticket;
   }
-  function emptyLoadingSave(key, body, group) {
-    // Hold zero-message snapshots only while this exact room is loading. After
-    // hydration, every supplied metadata value must already exist on disk.
-    const ctx = getContext(), active = loading.get(key);
+  function emptyLoadingSave(key, body, group, dispatch, readAtDispatch) {
+    // Bind to the read active when fetch was invoked, before body inspection can
+    // yield. The response may already have hydrated by the time parsing ends.
+    const ctx = getContext();
     const metadata = body.chat?.[0]?.chat_metadata;
-    if (group || active?.size !== 1 || currentKey(ctx) !== key || ctx?.chat?.length !== 0
+    if (group || !readAtDispatch || dispatch?.key !== key || dispatch?.count !== 0 || currentKey(ctx) !== key
       || !Array.isArray(body.chat) || body.chat.length !== 1
       || !metadata || typeof metadata !== 'object' || Array.isArray(metadata)) return null;
-    const ticket = active.values().next().value;
-    return ticket.superseded ? null : ticket;
+    return readAtDispatch.superseded ? null : readAtDispatch;
   }
-  function skipEmptySave(trace, count, stale = false) {
-    observe('skipped', trace, count, stale);
-    lastMessage = `기존 대화 ${count}개와 이미 저장된 설정을 확인해 오래된 빈 저장 요청을 생략했습니다. 파일은 변경하지 않았습니다.`;
+  function skipEmptySave(trace, count, stale = false, transient = false) {
+    observe('skipped', trace, count, stale, transient);
+    lastMessage = transient
+      ? `대화 ${count}개와 저장된 설정을 정상적으로 불러왔습니다. 로딩 전 빈 요청과 그 안의 임시 설정은 저장·병합하지 않고 버렸습니다. 기존 파일은 변경하지 않았습니다.`
+      : `기존 대화 ${count}개와 이미 저장된 설정을 확인해 오래된 빈 저장 요청을 생략했습니다. 파일은 변경하지 않았습니다.`;
     changed();
     return new Response(JSON.stringify({ ok: true, saved: false, skipped: true,
-      reason: stale ? 'STALE_EMPTY_SAVE_SKIPPED' : 'LOADING_EMPTY_SAVE_SKIPPED' }), {
+      reason: transient ? 'LOADING_TRANSIENT_SAVE_SKIPPED' : stale ? 'STALE_EMPTY_SAVE_SKIPPED' : 'LOADING_EMPTY_SAVE_SKIPPED' }), {
       status: 200, headers: { 'Content-Type': 'application/json', 'X-Chat-Safe-Skipped': stale ? 'stale-empty-save' : 'loading-empty-save' },
     });
   }
@@ -79,12 +80,14 @@ export function installStorageGuard(onChange = () => {}) {
     // Capture before the first await; later JSON inspection can run after a chat
     // transition and otherwise obscure the state at the original fetch call.
     const dispatch = observe('captureDispatch');
+    const activeAtDispatch = loading.get(dispatch?.key);
+    const readAtDispatch = activeAtDispatch?.size === 1 ? activeAtDispatch.values().next().value : null;
     let callers = [];
     if (url.pathname.endsWith('/save')) {
       try { callers = captureCallers(location.origin); } catch (_) {}
     }
     let body;
-    try { body = JSON.parse(await request.clone().text()); }
+    try { body = JSON.parse(typeof init?.body === 'string' ? init.body : await request.clone().text()); }
     catch (_) { return rejected('INVALID_BODY', '채팅 요청을 확인할 수 없어 전송을 막았습니다.'); }
     const key = keyFor(url.pathname, body), group = url.pathname.includes('/group/'), read = url.pathname.endsWith('/get');
     const baseline = baselines.get(key);
@@ -93,19 +96,29 @@ export function installStorageGuard(onChange = () => {}) {
     if (!read) {
       if (failed.has(key)) return rejected('READ_FAILED', '읽기에 실패한 방의 저장을 막았습니다. 채팅을 정상적으로 다시 불러와 주세요.', trace);
       if (!valid(body.chat, group)) return rejected('INVALID_CHAT', '올바르지 않은 채팅 저장을 막았습니다.', trace);
-      const loadingTicket = emptyLoadingSave(key, body, group);
+      const loadingTicket = emptyLoadingSave(key, body, group, dispatch, readAtDispatch);
       if (loadingTicket) {
         observe('deferred', trace);
         const ready = await loadingTicket.promise;
         const loaded = baselines.get(key), ctx = getContext();
         const relation = metadataRelation(body.chat[0].chat_metadata, loaded?.metadata);
         observe('metadataChecked', trace, relation);
-        if (ready && !disposed && !failed.has(key) && currentKey(ctx) === key
-          && loaded?.count > 0 && sameMessages(ctx?.chat, loaded.data)
-          && (relation === 'same' || relation === 'subset')) {
+        if (ready && !disposed && !failed.has(key) && !loading.has(key) && !loadingTicket.superseded
+          && loaded?.readTicket === loadingTicket && currentKey(ctx) === key
+          && loaded?.count > 0 && sameMessages(ctx?.chat, loaded.data)) {
           // Acknowledge a discarded empty snapshot, NOT a completed write. Never
           // replay it, replace its payload, change the save revision or touch disk.
-          return skipEmptySave(trace, loaded.count);
+          if (relation === 'same' || relation === 'subset') return skipEmptySave(trace, loaded.count);
+          // This request predates hydration, lacks a room identity, and its
+          // transient state has been replaced by the complete stored state.
+          // Do not merge temporary initialization settings into the real room.
+          // Any live metadata edit, supplied identity or unverified state keeps
+          // the normal rejection path instead of being silently discarded.
+          if (relation === 'different' && !Object.hasOwn(body.chat[0].chat_metadata, 'integrity')
+            && typeof loaded.metadata?.integrity === 'string' && loaded.metadata.integrity
+            && metadataRelation(ctx?.chatMetadata, loaded.metadata) === 'same') {
+            return skipEmptySave(trace, loaded.count, false, true);
+          }
         }
         if (ready && relation === 'different') return rejected('CHAT_LOADING_METADATA_CONFLICT', '빈 저장 요청에 기존 설정과 다른 내용이 있어 자동 생략하지 않았습니다. 기존 파일은 변경하지 않았습니다.', trace);
         return rejected('CHAT_LOADING', '채팅 불러오기 완료를 확인하지 못해 빈 저장 요청을 차단했습니다. 기존 파일은 변경하지 않았습니다.', trace);
@@ -162,7 +175,7 @@ export function installStorageGuard(onChange = () => {}) {
         const count = legacyEmpty ? 0 : rows(data, group).length;
         observe('parsed', trace, legacyEmpty ? [] : data, count);
         // A background read must not advance a loaded tab's save revision.
-        const record = { count, revision, data: legacyEmpty ? [] : rows(data, group), metadata: copyMetadata(data, group) };
+        const record = { count, revision, data: legacyEmpty ? [] : rows(data, group), metadata: copyMetadata(data, group), readTicket };
         if (!baselines.has(key)) baselines.set(key, record);
         setTimeout(() => {
           if (disposed) { readTicket?.finish(false); return; }

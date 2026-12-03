@@ -5,7 +5,7 @@ const path = require('node:path');
 const os = require('node:os');
 const http = require('node:http');
 const {chromium} = require('playwright');
-const {createProtection,targetFor} = require('../server-plugin/core.cjs');
+const {createProtection,targetFor,VERSION} = require('../server-plugin/core.cjs');
 let browser;
 test.before(async()=>{browser=await chromium.launch({executablePath:process.env.POPUP_CHROMIUM || undefined,args:['--no-sandbox']});});
 test.after(async()=>{await browser?.close();});
@@ -18,7 +18,7 @@ async function fixture(t,{companion=true}={}) {
   const target=targetFor({user,body},'/save');fs.mkdirSync(path.dirname(target.filename));
   const write=data=>fs.writeFileSync(target.filename,data.map(m=>JSON.stringify(m)).join('\n'));
   write(makeChat(5));
-  const protection=createProtection(); let forcedRead=null, saveCalls=0;
+  const protection=createProtection(); let forcedRead=null, saveCalls=0, readBarrier=null;
   const server=http.createServer(async(req,res)=>{
     if(req.url==='/') {res.setHeader('Content-Type','text/html');return res.end('<div id="extensions_settings"></div><div id="chat"></div><div id="snapshots"></div>');}
     if(req.url.startsWith('/extension/')) {
@@ -28,11 +28,12 @@ async function fixture(t,{companion=true}={}) {
     let raw='';for await(const chunk of req)raw+=chunk;req.body=raw?JSON.parse(raw):{};req.user=user;
     res.status=function(n){this.statusCode=n;return this;};res.type=function(type){this.setHeader('Content-Type',type);return this;};
     res.send=function(body){if(typeof body==='object'){this.setHeader('Content-Type','application/json');this.end(JSON.stringify(body));}else this.end(body);return this;};res.json=res.send;
-    if(req.url==='/api/plugins/chat-safe/status')return companion?res.json({version:'1.1.0',active:true}):res.status(404).send('missing');
+    if(req.url==='/api/plugins/chat-safe/status')return companion?res.json({version:VERSION,active:true,identityDiagnostics:true}):res.status(404).send('missing');
     if(req.url==='/api/plugins/chat-safe/snapshots')return protection.list(req,res);
     if(req.url==='/api/plugins/chat-safe/download')return protection.download(req,res);
     if(req.url==='/api/chats/get' && forcedRead) return res.status(forcedRead.status).send(forcedRead.data);
     if(req.url==='/api/chats/get') {
+      if(readBarrier)await readBarrier;
       if(companion)return protection.wrap('/get',()=>{})(req,res,()=>{});
       return res.json(fs.readFileSync(target.filename,'utf8').split('\n').map(JSON.parse));
     }
@@ -49,15 +50,15 @@ async function fixture(t,{companion=true}={}) {
     const page=await context.newPage();await page.goto(`http://127.0.0.1:${server.address().port}/`);
     await page.evaluate(async()=>{
       window.ctx={chat:[],characterId:0,characters:[{avatar:'char.png'}],getCurrentChatId:()=> 'room',getRequestHeaders:()=>({'Content-Type':'application/json'}),extensionSettings:{},saveSettingsDebounced(){},eventTypes:{CHAT_CHANGED:'changed'},eventSource:{on(){},off(){}}};
-      window.SillyTavern={getContext:()=>window.ctx};window.jQuery=fn=>fn();window.toastr={warning(){},info(){}};
+      window.SillyTavern={getContext:()=>window.ctx};window.jQuery=fn=>fn();window.warnings=[];window.toastr={warning(...args){warnings.push(args);},info(){}};
       window.extension=await import('/extension/index.js');
-      window.read=async()=>{const r=await fetch('/api/chats/get',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({avatar_url:'char.png',file_name:'room'})});const data=await r.json();if(r.ok)ctx.chat=data.slice(1);return {status:r.status,data};};
+      window.read=async()=>{const r=await fetch('/api/chats/get',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({avatar_url:'char.png',file_name:'room'})});const data=await r.json();if(r.ok){ctx.chat=data.slice(1);ctx.chatMetadata=data[0]?.chat_metadata;}return {status:r.status,data};};
       window.save=async(data)=>{ctx.chat=data.slice(1);const r=await fetch(new Request(location.origin+'/api/chats/save',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({avatar_url:'char.png',file_name:'room',chat:data})}));return {status:r.status,data:await r.json()};};
     });
     return page;
   }
   t.after(async()=>{await context.close();await new Promise(resolve=>server.close(resolve));fs.rmSync(root,{recursive:true,force:true});});
-  return {page,write,target,server,context,setRead(value){forcedRead=value;},get saveCalls(){return saveCalls;}};
+  return {page,write,target,server,context,setRead(value){forcedRead=value;},holdRead(){let release;readBarrier=new Promise(r=>release=r);return()=>{readBarrier=null;release();};},get saveCalls(){return saveCalls;}};
 }
 test('browser-to-server greeting reset is blocked; explicit matching deletion can be approved once',async t=>{
   const f=await fixture(t);const p=await f.page();await p.evaluate(()=>read());
@@ -102,11 +103,30 @@ test('stale pending approval cannot replay after chat contents change',async t=>
 });
 test('recovery panel downloads exact preserved JSONL and missing server status is explicit',async t=>{
   const f=await fixture(t);const p=await f.page();const original=fs.readFileSync(f.target.filename,'utf8');await p.evaluate(()=>read());
+  await p.click('#chat-safe-backups');await p.waitForFunction(()=>document.getElementById('chat-safe-snapshots').textContent.includes('아직 없습니다'));
+  assert.equal((await p.evaluate(data=>save(data),makeChat(6))).status,200);
   await p.click('#chat-safe-backups');await p.waitForSelector('#chat-safe-snapshots button');
   const event=p.waitForEvent('download');await p.click('#chat-safe-snapshots button');const download=await event;
   assert.equal(fs.readFileSync(await download.path(),'utf8'),original);
   const f2=await fixture(t,{companion:false});const p2=await f2.page();
   await p2.waitForFunction(()=>document.getElementById('chat-safe-server-status').textContent.includes('미연결'));
+});
+
+test('browser loading conflict retains all 2805 messages, emits no warning and later saves normally',async t=>{
+  const f=await fixture(t),chat=makeChat(2805);chat[0].chat_metadata.scene={counter:7};f.write(chat);
+  const original=fs.readFileSync(f.target.filename,'utf8');const release=f.holdRead();const p=await f.page();
+  await p.evaluate(()=>{window.loading=read();});
+  await p.waitForFunction(()=>JSON.parse(window.__chatSafeStorage.diagnosticReport()).events.some(e=>e.event==='read-start'));
+  await p.evaluate(()=>{window.emptySave=fetch('/api/chats/save',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({avatar_url:'char.png',file_name:'room',chat:[{chat_metadata:{scene:{counter:0}}}]})}).then(async r=>({status:r.status,body:await r.json()}));});
+  await p.waitForFunction(()=>JSON.parse(window.__chatSafeStorage.diagnosticReport()).events.some(e=>e.event==='empty-save-waiting-for-read'));
+  assert.equal(f.saveCalls,0);release();
+  const result=await p.evaluate(async()=>{await loading;return await emptySave;});
+  assert.equal(result.status,200);assert.equal(result.body.reason,'LOADING_TRANSIENT_SAVE_SKIPPED');assert.equal(result.body.saved,false);
+  assert.equal(f.saveCalls,0);assert.equal(fs.readFileSync(f.target.filename,'utf8'),original);
+  assert.deepEqual(await p.evaluate(()=>({count:ctx.chat.length,counter:ctx.chatMetadata.scene.counter,warnings:warnings.length})),{count:2805,counter:7,warnings:0});
+  const next=[...chat,{mes:'next reply',name:'char',is_user:false}];
+  assert.equal((await p.evaluate(value=>save(value),next)).status,200);assert.equal(f.saveCalls,1);
+  assert.deepEqual(fs.readFileSync(f.target.filename,'utf8').split('\n').map(JSON.parse),next);
 });
 test('real module disable/re-enable restores fetch chain and normal save still works',async t=>{
   const f=await fixture(t);const p=await f.page();await p.evaluate(()=>{extension.dispose();extension.init();});
