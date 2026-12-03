@@ -6,14 +6,14 @@ const path = require('node:path');
 const {createProtection, targetFor} = require('../server-plugin/core.cjs');
 const tick = () => new Promise(resolve => setTimeout(resolve, 0));
 async function until(fn) { for(let i=0;i<200;i++){if(fn())return;await tick();}throw Error('condition not reached'); }
-async function fixture(t, count=2799) {
+async function fixture(t, count=2799, metadata={integrity:'room-identity'}) {
   const {installStorageGuard}=await import('../storage-guard.js');
   const root=fs.mkdtempSync(path.join(os.tmpdir(),'chat-safe-loading-'));
   const directories={chats:path.join(root,'chats'),groupChats:path.join(root,'groups'),backups:path.join(root,'backups')};
   Object.values(directories).forEach(p=>fs.mkdirSync(p));
   const user={directories,profile:{handle:'test'}};
   const body={avatar_url:'test.png',file_name:'room'};
-  const original=[{chat_metadata:{integrity:'room-identity'}},...Array.from({length:count},(_,i)=>({mes:'message '+i,name:'character',is_user:false}))];
+  const original=[{chat_metadata:structuredClone(metadata)},...Array.from({length:count},(_,i)=>({mes:'message '+i,name:'character',is_user:false}))];
   const target=targetFor({body,user},'/save');fs.mkdirSync(path.dirname(target.filename));
   const bytes=original.map(m=>JSON.stringify(m)).join('\n');fs.writeFileSync(target.filename,bytes);
   let releaseRead, started=false, readFailure=null, writes=0, saveRequests=0, activeRoom='room';
@@ -36,7 +36,7 @@ async function fixture(t, count=2799) {
   const api=installStorageGuard();
   t.after(()=>{api.dispose();global.window=previousWindow;global.location=previousLocation;fs.rmSync(root,{recursive:true,force:true});});
   const request=(operation,chat)=>window.fetch('http://chat-safe.test/api/chats/'+operation,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...body,...(chat?{chat}:{})})});
-  const read=async()=>{const result=await request('get');if(!result.ok)return result;const data=await result.json();ctx.chat=data.slice(1);return result;};
+  const read=async()=>{const result=await request('get');if(!result.ok)return result;const data=await result.json();ctx.chatMetadata=data[0]?.chat_metadata;ctx.chat=data.slice(1);return result;};
   return {api,ctx,original,target,bytes,read,request,warnings,releaseRead,
     started:()=>started,events:()=>JSON.parse(api.diagnosticReport()).events,
     writes:()=>writes,saveRequests:()=>saveRequests,
@@ -61,16 +61,18 @@ test('2799-message opening race discards only the empty snapshot, keeps file byt
   assert.equal((await f.request('save',next)).status,200);
   assert.equal(f.writes(),1);assert.equal(fs.readFileSync(f.target.filename,'utf8').split('\n').length,2801);
 });
-test('ordinary empty saves and nonempty/metadata-bearing loading saves retain server rejection',async t=>{
+test('ordinary empty saves and actual metadata changes remain blocked',async t=>{
   const f=await fixture(t,3);
   assert.equal((await f.request('save',empty())).status,409);
   const reading=f.read();await until(f.started);
-  for(const payload of [[{chat_metadata:{note:'important edit'}}],[{chat_metadata:{integrity:'room-identity'}}],[{chat_metadata:{}},{mes:'actual new text'}]]){
-    assert.equal((await f.request('save',payload)).status,409);
-  }
+  assert.equal((await f.request('save',[{chat_metadata:{}},{mes:'actual new text'}])).status,409);
+  const changed=f.request('save',[{chat_metadata:{note:'important edit'}}]);
+  const wrong=f.request('save',[{chat_metadata:{integrity:'another-room'}}]);
+  await until(()=>f.events().filter(e=>e.event==='empty-save-waiting-for-read').length===2);
+  f.releaseRead();await reading;
+  assert.equal((await changed).status,409);assert.equal((await wrong).status,409);
   assert.equal(f.events().filter(e=>e.event==='loading-empty-save-skipped').length,0);
   assert.equal(f.writes(),0);assert.equal(fs.readFileSync(f.target.filename,'utf8'),f.bytes);
-  f.releaseRead();await reading;
 });
 for(const failure of [{status:503,body:'{}'},{status:200,body:'invalid json'},{status:200,body:'[]'}]){
   test('failed, malformed or empty read never acknowledges a skipped save: '+JSON.stringify(failure),async t=>{
@@ -109,4 +111,46 @@ test('a populated screen prevents a background read from hiding an intentional e
   assert.equal((await f.request('save',empty())).status,409);
   assert.equal(f.events().filter(e=>e.event==='empty-save-waiting-for-read').length,0);
   f.releaseRead();await reading;assert.equal(f.writes(),0);
+});
+
+test('one metadata field already stored is safely skipped after loading 2801 messages',async t=>{
+  const f=await fixture(t,2801,{integrity:'room-identity',scene:{enabled:true,counter:3},note:'retained'});
+  const reading=f.read();await until(f.started);
+  const saving=f.request('save',[{chat_metadata:{scene:{counter:3,enabled:true}}}]);
+  await until(()=>f.events().some(e=>e.event==='empty-save-waiting-for-read'));
+  f.releaseRead();await reading;
+  const response=await saving;assert.equal(response.status,200);assert.equal((await response.json()).saved,false);
+  assert.equal(f.saveRequests(),0);assert.equal(f.writes(),0);assert.equal(f.warnings.length,0);
+  assert.equal(fs.readFileSync(f.target.filename,'utf8'),f.bytes);
+  assert.equal(f.events().find(e=>e.event==='empty-save-metadata-checked').metadataComparedWithBaseline,'subset');
+});
+
+test('a late empty snapshot with all 26 stored metadata fields is skipped without writing',async t=>{
+  const metadata={integrity:'room-identity',...Object.fromEntries(Array.from({length:25},(_,i)=>['setting'+i,{enabled:true,value:i}]))};
+  const f=await fixture(t,2799,metadata);const reading=f.read();await until(f.started);f.releaseRead();await reading;await tick();
+  const response=await f.request('save',[{chat_metadata:structuredClone(metadata)}]);
+  assert.equal(response.status,200);assert.equal((await response.json()).reason,'STALE_EMPTY_SAVE_SKIPPED');
+  assert.equal(f.saveRequests(),0);assert.equal(f.writes(),0);assert.equal(f.warnings.length,0);
+  assert.equal(f.events().at(-1).event,'stale-empty-save-skipped');
+  assert.equal(fs.readFileSync(f.target.filename,'utf8'),f.bytes);
+  const next=[f.original[0],...f.ctx.chat,{mes:'new reply'}];f.ctx.chat=next.slice(1);
+  assert.equal((await f.request('save',next)).status,200);assert.equal(f.writes(),1);
+});
+
+test('live metadata mutation cannot change the saved comparison baseline or hide a real edit',async t=>{
+  const f=await fixture(t,3,{integrity:'room-identity',scene:{counter:1}});
+  const reading=f.read();await until(f.started);f.releaseRead();await reading;await tick();
+  f.ctx.chatMetadata.scene.counter=2;
+  const response=await f.request('save',[{chat_metadata:f.ctx.chatMetadata}]);
+  assert.equal(response.status,409);assert.equal(f.writes(),0);
+  assert.equal(f.events().filter(e=>e.event==='save-start').at(-1).metadataComparedWithBaseline,'different');
+  assert.equal(fs.readFileSync(f.target.filename,'utf8'),f.bytes);
+});
+
+test('intentional deletion with an empty screen and same metadata still requires approval',async t=>{
+  const f=await fixture(t,3);const reading=f.read();await until(f.started);f.releaseRead();await reading;await tick();
+  f.ctx.chat=[];
+  const response=await f.request('save',[{chat_metadata:structuredClone(f.original[0].chat_metadata)}]);
+  assert.equal(response.status,409);assert.equal((await response.json()).code,'CHAT_SHRANK');
+  assert.equal(f.writes(),0);assert.equal(fs.readFileSync(f.target.filename,'utf8'),f.bytes);
 });

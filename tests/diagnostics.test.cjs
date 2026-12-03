@@ -16,8 +16,21 @@ test('caller tracing exports only same-origin script paths and source positions'
     assert.deepEqual(result,[{source:'script.js',line:7451,column:30},{source:'scripts/extensions/third-party/example/index.js',line:20,column:5}]);
     assert.ok(!JSON.stringify(result).includes('PRIVATE'));
     const many=Array.from({length:20},(_,i)=>`f@https://private-host.test/scripts/module${i}.js:${i+1}:1`).join('\n');
-    assert.equal(sanitizeCallers(many,'https://private-host.test').length,8);
+    assert.equal(sanitizeCallers(many,'https://private-host.test').length,20);
     assert.deepEqual(sanitizeCallers(undefined,'https://private-host.test'),[]);
+});
+
+test('deep transport chains retain the caller beyond ten frames and restore the global stack setting',async()=>{
+    const vm=require('node:vm');
+    const {captureCallers}=await import('../diagnostics.js');
+    const before=Object.getOwnPropertyDescriptor(Error,'stackTraceLimit');
+    let call=()=>captureCallers('https://chat-safe.test');
+    for(let i=0;i<24;i++) call=vm.runInThisContext('(next)=>function transport(){return next();}',{filename:`https://chat-safe.test/scripts/extensions/third-party/wrapper${i}/index.js`})(call);
+    call=vm.runInThisContext('(next)=>function saveChat(){return next();}',{filename:'https://chat-safe.test/script.js'})(call);
+    const result=call();
+    assert.ok(result.some(frame=>frame.source==='script.js'));
+    assert.equal(result.filter(frame=>frame.source.includes('/wrapper')).length,24);
+    assert.deepEqual(Object.getOwnPropertyDescriptor(Error,'stackTraceLimit'),before);
 });
 
 test('dispatch state stays distinct from the later request-inspection state',async()=>{

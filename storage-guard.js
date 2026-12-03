@@ -1,6 +1,7 @@
 // HTTP protection is separate from the optional UI transition lock.
 // Server companion closes the read/check/write race and retains recovery files.
-import { createDiagnostics, sanitizeCallers } from './diagnostics.js';
+import { createDiagnostics, captureCallers } from './diagnostics.js';
+import { copyMetadata, metadataRelation } from './metadata-compare.js';
 
 export function installStorageGuard(onChange = () => {}) {
   if (window.__chatSafeStorage) return window.__chatSafeStorage;
@@ -51,16 +52,24 @@ export function installStorageGuard(onChange = () => {}) {
     return ticket;
   }
   function emptyLoadingSave(key, body, group) {
-    // Only a completely empty header captured while this exact room is loading.
-    // Nonempty messages, identity values and metadata edits always use normal protection.
+    // Hold zero-message snapshots only while this exact room is loading. After
+    // hydration, every supplied metadata value must already exist on disk.
     const ctx = getContext(), active = loading.get(key);
     const metadata = body.chat?.[0]?.chat_metadata;
     if (group || active?.size !== 1 || currentKey(ctx) !== key || ctx?.chat?.length !== 0
       || !Array.isArray(body.chat) || body.chat.length !== 1
-      || !metadata || typeof metadata !== 'object' || Array.isArray(metadata)
-      || Object.keys(metadata).length !== 0) return null;
+      || !metadata || typeof metadata !== 'object' || Array.isArray(metadata)) return null;
     const ticket = active.values().next().value;
     return ticket.superseded ? null : ticket;
+  }
+  function skipEmptySave(trace, count, stale = false) {
+    observe('skipped', trace, count, stale);
+    lastMessage = `기존 대화 ${count}개와 이미 저장된 설정을 확인해 오래된 빈 저장 요청을 생략했습니다. 파일은 변경하지 않았습니다.`;
+    changed();
+    return new Response(JSON.stringify({ ok: true, saved: false, skipped: true,
+      reason: stale ? 'STALE_EMPTY_SAVE_SKIPPED' : 'LOADING_EMPTY_SAVE_SKIPPED' }), {
+      status: 200, headers: { 'Content-Type': 'application/json', 'X-Chat-Safe-Skipped': stale ? 'stale-empty-save' : 'loading-empty-save' },
+    });
   }
   const guarded = async function(input, init) {
     let request, url;
@@ -72,7 +81,7 @@ export function installStorageGuard(onChange = () => {}) {
     const dispatch = observe('captureDispatch');
     let callers = [];
     if (url.pathname.endsWith('/save')) {
-      try { callers = sanitizeCallers(new Error().stack, location.origin); } catch (_) {}
+      try { callers = captureCallers(location.origin); } catch (_) {}
     }
     let body;
     try { body = JSON.parse(await request.clone().text()); }
@@ -89,18 +98,27 @@ export function installStorageGuard(onChange = () => {}) {
         observe('deferred', trace);
         const ready = await loadingTicket.promise;
         const loaded = baselines.get(key), ctx = getContext();
+        const relation = metadataRelation(body.chat[0].chat_metadata, loaded?.metadata);
+        observe('metadataChecked', trace, relation);
         if (ready && !disposed && !failed.has(key) && currentKey(ctx) === key
-          && loaded?.count > 0 && sameMessages(ctx?.chat, loaded.data)) {
+          && loaded?.count > 0 && sameMessages(ctx?.chat, loaded.data)
+          && (relation === 'same' || relation === 'subset')) {
           // Acknowledge a discarded empty snapshot, NOT a completed write. Never
           // replay it, replace its payload, change the save revision or touch disk.
-          observe('skipped', trace, loaded.count);
-          lastMessage = `채팅 ${loaded.count}개를 불러오는 중 발생한 빈 저장 요청을 생략했습니다. 기존 대화는 변경하지 않았습니다.`;
-          changed();
-          return new Response(JSON.stringify({ ok: true, saved: false, skipped: true, reason: 'LOADING_EMPTY_SAVE_SKIPPED' }), {
-            status: 200, headers: { 'Content-Type': 'application/json', 'X-Chat-Safe-Skipped': 'loading-empty-save' },
-          });
+          return skipEmptySave(trace, loaded.count);
         }
+        if (ready && relation === 'different') return rejected('CHAT_LOADING_METADATA_CONFLICT', '빈 저장 요청에 기존 설정과 다른 내용이 있어 자동 생략하지 않았습니다. 기존 파일은 변경하지 않았습니다.', trace);
         return rejected('CHAT_LOADING', '채팅 불러오기 완료를 확인하지 못해 빈 저장 요청을 차단했습니다. 기존 파일은 변경하지 않았습니다.', trace);
+      }
+      // A delayed snapshot can arrive after loading. Suppress it only when the
+      // populated screen matches the saved baseline AND its complete metadata
+      // (including identity) is already stored. Never discard new metadata edits.
+      if (!group && body.chat.length === 1 && !loading.has(key) && baseline?.revision
+        && baseline.count > 0 && typeof baseline.metadata?.integrity === 'string' && baseline.metadata.integrity
+        && currentKey(getContext()) === key && sameMessages(getContext()?.chat, baseline.data)
+        && metadataRelation(body.chat[0].chat_metadata, baseline.metadata) === 'same') {
+        observe('metadataChecked', trace, 'same');
+        return skipEmptySave(trace, baseline.count, true);
       }
       // With a server companion, a reduction gets a bound, one-use approval token.
       if (!baseline?.revision && baseline && rows(body.chat, group).length < baseline.count) {
@@ -144,7 +162,7 @@ export function installStorageGuard(onChange = () => {}) {
         const count = legacyEmpty ? 0 : rows(data, group).length;
         observe('parsed', trace, legacyEmpty ? [] : data, count);
         // A background read must not advance a loaded tab's save revision.
-        const record = { count, revision, data: legacyEmpty ? [] : rows(data, group) };
+        const record = { count, revision, data: legacyEmpty ? [] : rows(data, group), metadata: copyMetadata(data, group) };
         if (!baselines.has(key)) baselines.set(key, record);
         setTimeout(() => {
           if (disposed) { readTicket?.finish(false); return; }
@@ -157,7 +175,7 @@ export function installStorageGuard(onChange = () => {}) {
         return data;
       };
     } else {
-      baselines.set(key, { count: rows(body.chat, group).length, revision, data: rows(body.chat, group) });
+      baselines.set(key, { count: rows(body.chat, group).length, revision, data: rows(body.chat, group), metadata: copyMetadata(body.chat, group) });
       if (pending?.key === key) pending = null;
       observe('saved', trace);
       changed();
@@ -213,7 +231,7 @@ export function installStorageGuard(onChange = () => {}) {
         data = await response.json();
       } catch (error) { observe('failed', trace, response ? 'INVALID_RESPONSE' : 'NETWORK_ERROR', response?.status); throw error; }
       if (!response.ok) { observe('failed', trace, data.code, response.status, data.diagnostic); pending = null; changed(data.message); throw new Error(data.message || '변경이 저장되지 않았습니다.'); }
-      baselines.set(saved.key, { count: rows(saved.body.chat, saved.group).length, data: rows(saved.body.chat, saved.group), revision: response.headers.get('X-Chat-Safe-Revision') });
+      baselines.set(saved.key, { count: rows(saved.body.chat, saved.group).length, data: rows(saved.body.chat, saved.group), metadata: copyMetadata(saved.body.chat, saved.group), revision: response.headers.get('X-Chat-Safe-Revision') });
       pending = null; changed('확인한 변경을 저장했습니다. 이전 내용은 복구본에 남아 있습니다.');
       observe('saved', trace);
     },
