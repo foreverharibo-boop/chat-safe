@@ -70,6 +70,8 @@ test('ordinary empty saves and actual metadata changes remain blocked',async t=>
   const wrong=f.request('save',[{chat_metadata:{integrity:'another-room'}}]);
   await until(()=>f.events().filter(e=>e.event==='empty-save-waiting-for-read').length===2);
   f.releaseRead();await reading;
+  // A real edit still present on the hydrated screen must not be discarded.
+  f.ctx.chatMetadata.note='important edit';
   assert.equal((await changed).status,409);assert.equal((await wrong).status,409);
   assert.equal(f.events().filter(e=>e.event==='loading-empty-save-skipped').length,0);
   assert.equal(f.writes(),0);assert.equal(fs.readFileSync(f.target.filename,'utf8'),f.bytes);
@@ -153,4 +155,84 @@ test('intentional deletion with an empty screen and same metadata still requires
   const response=await f.request('save',[{chat_metadata:structuredClone(f.original[0].chat_metadata)}]);
   assert.equal(response.status,409);assert.equal((await response.json()).code,'CHAT_SHRANK');
   assert.equal(f.writes(),0);assert.equal(fs.readFileSync(f.target.filename,'utf8'),f.bytes);
+});
+
+test('2805-message loading conflict discards only superseded identity-less state, then saves normally',async t=>{
+  const f=await fixture(t,2805,{integrity:'room-identity',scene:{counter:7}});
+  const reading=f.read();await until(f.started);
+  const saving=f.request('save',[{chat_metadata:{scene:{counter:0}}}]);
+  await until(()=>f.events().some(e=>e.event==='empty-save-waiting-for-read'));
+  f.releaseRead();await reading;
+  const response=await saving;
+  assert.equal(response.status,200);
+  assert.deepEqual(await response.json(),{ok:true,saved:false,skipped:true,reason:'LOADING_TRANSIENT_SAVE_SKIPPED'});
+  assert.equal(f.warnings.length,0);assert.equal(f.saveRequests(),0);assert.equal(f.writes(),0);
+  assert.equal(f.ctx.chat.length,2805);assert.equal(f.ctx.chatMetadata.scene.counter,7);
+  assert.equal(fs.readFileSync(f.target.filename,'utf8'),f.bytes);
+  assert.equal(f.events().at(-1).event,'loading-transient-save-skipped');
+  assert.equal(f.events().at(-1).transientMetadataDiscarded,true);
+  assert.equal(f.events().filter(e=>e.event==='save-ok').length,0);
+  const next=[{chat_metadata:f.ctx.chatMetadata},...f.ctx.chat,{mes:'next message'}];
+  f.ctx.chat=next.slice(1);
+  assert.equal((await f.request('save',next)).status,200);assert.equal(f.writes(),1);
+});
+
+for(const identity of ['room-identity','wrong-room',null]) {
+  test('loading metadata change with supplied identity remains blocked: '+identity,async t=>{
+    const f=await fixture(t,3,{integrity:'room-identity',scene:{counter:7}});
+    const reading=f.read();await until(f.started);
+    const saving=f.request('save',[{chat_metadata:{integrity:identity,scene:{counter:0}}}]);
+    await until(()=>f.events().some(e=>e.event==='empty-save-waiting-for-read'));
+    f.releaseRead();await reading;
+    assert.equal((await saving).status,409);assert.equal(f.writes(),0);
+    assert.equal(fs.readFileSync(f.target.filename,'utf8'),f.bytes);
+  });
+}
+
+test('an identity-less empty request made after loading still cannot discard changed metadata',async t=>{
+  const f=await fixture(t,3,{integrity:'room-identity',scene:{counter:7}});
+  const reading=f.read();await until(f.started);f.releaseRead();await reading;await tick();
+  const response=await f.request('save',[{chat_metadata:{scene:{counter:0}}}]);
+  assert.equal(response.status,409);assert.equal(f.writes(),0);
+  assert.equal(f.events().filter(e=>e.event==='loading-transient-save-skipped').length,0);
+});
+
+test('missing live metadata cannot acknowledge a discarded initialization snapshot',async t=>{
+  const f=await fixture(t,3,{integrity:'room-identity',scene:{counter:7}});
+  const reading=f.read();await until(f.started);
+  const saving=f.request('save',[{chat_metadata:{scene:{counter:0}}}]);
+  await until(()=>f.events().some(e=>e.event==='empty-save-waiting-for-read'));
+  f.releaseRead();await reading;delete f.ctx.chatMetadata;
+  assert.equal((await saving).status,409);assert.equal(f.writes(),0);
+});
+
+test('a streamed request inspected after hydration stays bound to its dispatch-time read',async t=>{
+  const f=await fixture(t,3,{integrity:'room-identity',scene:{counter:7}});
+  const reading=f.read();await until(f.started);
+  let finishBody;
+  const stream=new ReadableStream({start(controller){finishBody=()=>{
+    controller.enqueue(new TextEncoder().encode(JSON.stringify({avatar_url:'test.png',file_name:'room',chat:[{chat_metadata:{scene:{counter:0}}}]})));
+    controller.close();
+  };}});
+  const saving=window.fetch(new Request('http://chat-safe.test/api/chats/save',{method:'POST',body:stream,duplex:'half'}));
+  f.releaseRead();await reading;await tick();finishBody();
+  const response=await saving;
+  assert.equal((await response.json()).reason,'LOADING_TRANSIENT_SAVE_SKIPPED');
+  assert.equal(f.writes(),0);assert.equal(f.saveRequests(),0);
+  const start=f.events().find(e=>e.event==='save-start');
+  assert.equal(start.dispatchMessageCount,0);assert.equal(start.currentMessageCount,3);
+});
+
+test('a newer read cannot authorize an older streamed empty snapshot',async t=>{
+  const f=await fixture(t,3,{integrity:'room-identity',scene:{counter:7}});
+  const reading=f.read();await until(f.started);
+  let finishBody;
+  const stream=new ReadableStream({start(controller){finishBody=()=>{
+    controller.enqueue(new TextEncoder().encode(JSON.stringify({avatar_url:'test.png',file_name:'room',chat:[{chat_metadata:{scene:{counter:0}}}]})));
+    controller.close();
+  };}});
+  const saving=window.fetch(new Request('http://chat-safe.test/api/chats/save',{method:'POST',body:stream,duplex:'half'}));
+  f.releaseRead();await reading;await tick();await f.read();await tick();finishBody();
+  assert.equal((await saving).status,409);assert.equal(f.writes(),0);
+  assert.equal(f.events().filter(e=>e.event==='loading-transient-save-skipped').length,0);
 });

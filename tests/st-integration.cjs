@@ -7,6 +7,7 @@ const os=require('node:os');
 const {createRequire}=require('node:module');
 const {pathToFileURL}=require('node:url');
 const {install}=require('../scripts/install-server.cjs');
+const {VERSION}=require('../server-plugin/core.cjs');
 async function main(){
   const root=path.resolve(process.argv[2]);
   if(fs.existsSync(path.join(root,'config.yaml')))throw new Error('Use a disposable ST checkout without config.yaml.');
@@ -38,7 +39,7 @@ async function main(){
   const body={avatar_url:'Character.png',file_name:'room'};
   const post=async(route,data,headers={})=>{const response=await fetch(base+route,{method:'POST',headers:{'Content-Type':'application/json',...headers},body:JSON.stringify(data)});return{status:response.status,body:await response.json(),revision:response.headers.get('x-chat-safe-revision')};};
   try{
-    const status=await(await fetch(base+'/api/plugins/chat-safe/status')).json();assert.equal(status.active,true);
+    const status=await(await fetch(base+'/api/plugins/chat-safe/status')).json();assert.equal(status.active,true);assert.equal(status.version,VERSION);
     const initial=await post('/api/chats/save',{...body,chat:chat(8)});assert.equal(initial.status,200);
     const before=fs.readFileSync(file,'utf8');
     const reset=await post('/api/chats/save',{...body,chat:chat(1),force:true});assert.equal(reset.status,409);assert.equal(fs.readFileSync(file,'utf8'),before);
@@ -55,7 +56,9 @@ async function main(){
     fs.writeFileSync(file,before);await post('/api/chats/get',body);
     const reduction=await post('/api/chats/save',{...body,chat:chat(3)});
     const approved=await post('/api/chats/save',{...body,chat:chat(3)},{'X-Chat-Safe-Approval':reduction.body.approval});assert.equal(approved.status,200);
-    const snapshots=await post('/api/plugins/chat-safe/snapshots',body);assert.ok(snapshots.body.total>=2);
+    // Reads no longer snapshot the nine-message state. All mutations above
+    // share the same eight-message original, so its recovery copy is deduped.
+    const snapshots=await post('/api/plugins/chat-safe/snapshots',body);assert.equal(snapshots.body.total,1);
     const id=snapshots.body.snapshots.find(e=>e.bytes===Buffer.byteLength(before)).id;
     const downloaded=await fetch(base+'/api/plugins/chat-safe/download',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...body,snapshot:id})});assert.equal(await downloaded.text(),before);
     console.log('PASS real ST recovery: explicit deletion approval and exact original download');

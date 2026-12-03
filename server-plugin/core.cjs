@@ -2,7 +2,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const VERSION = '1.1.1';
+const VERSION = '1.1.2';
 const hash = value => crypto.createHash('sha256').update(value).digest('hex');
 const object = value => value && typeof value === 'object' && !Array.isArray(value);
 class ProtectionError extends Error {
@@ -159,7 +159,10 @@ function createProtection() {
           catch (error) { poisoned.add(target.filename); throw error; }
           const read = operation.endsWith('/get');
           if (read) {
-            if (old.chat !== null) { preserve(target, old.raw); poisoned.delete(target.filename); }
+            // Reads must not wait for backup writes/fsync or re-read a complete
+            // snapshot. Preserve the original before content-changing writes,
+            // deletion and rename below; a backup failure still blocks those.
+            if (old.chat !== null) poisoned.delete(target.filename);
             res.setHeader('X-Chat-Safe-Revision', old.revision);
             // Only true ENOENT may become an empty chat. Bad JSON/IO/zero bytes fail above.
             return res.json(old.chat ?? []);

@@ -3,6 +3,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { createRequire } = require('node:module');
+const { VERSION } = require('../server-plugin/core.cjs');
 function install(root = process.cwd()) {
   root = path.resolve(root);
   if (!fs.existsSync(path.join(root, 'src/endpoints/chats.js'))) throw new Error('SillyTavern 폴더에서 실행해 주세요.');
@@ -36,7 +37,7 @@ function install(root = process.cwd()) {
     // Only our own previous code directory, never chat data.
     if (moved) fs.rmSync(previous, { recursive: true });
     console.log('챗 세이프 서버 보호 설치 완료. 실리태번 서버를 재시작해 주세요.');
-    console.log('확장 설정에서 “서버 저장 보호 작동 중 · 1.1.1”을 확인해 주세요.');
+    console.log(`확장 설정에서 “서버 저장 보호 작동 중 · ${VERSION}”을 확인해 주세요.`);
   } catch (error) {
     if (activated) fs.rmSync(destination, { recursive: true, force: true });
     if (moved && fs.existsSync(previous)) fs.renameSync(previous, destination);
