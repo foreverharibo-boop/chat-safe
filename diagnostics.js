@@ -1,12 +1,13 @@
 // Only explicit diagnostic fields leave this module. Reports never include request
 // bodies, chat text, chat filenames, identity values, revision tokens, headers or server messages.
-export const DIAGNOSTICS_VERSION = '1.1.3';
+import { metadataRelation } from './metadata-compare.js';
+export const DIAGNOSTICS_VERSION = '1.1.4';
 // Stack traces may contain hostnames, query credentials or local paths. Export
 // only same-origin SillyTavern JavaScript paths and numeric source locations.
 export function sanitizeCallers(stack, origin) {
     const callers = [];
     if (typeof stack !== 'string') return callers;
-    for (const line of stack.split('\n').slice(0, 30)) {
+    for (const line of stack.split('\n').slice(0, 100)) {
         const match = line.match(/(https?:\/\/[^\s)]+):(\d+):(\d+)\)?\s*$/);
         if (!match) continue;
         let url;
@@ -17,11 +18,27 @@ export function sanitizeCallers(stack, origin) {
         const entry = { source: path.slice(1), line: Number(match[2]), column: Number(match[3]) };
         if (!Number.isSafeInteger(entry.line) || !Number.isSafeInteger(entry.column)) continue;
         if (!callers.some(other => other.source === entry.source && other.line === entry.line && other.column === entry.column)) callers.push(entry);
-        if (callers.length === 8) break;
+        if (callers.length === 64) break;
     }
     return callers;
 }
-const codes = new Set(['INVALID_BODY', 'READ_FAILED', 'INVALID_CHAT', 'INVALID_HEADER', 'CHAT_SHRANK', 'STALE_CHAT', 'RELOAD_REQUIRED', 'CHAT_ID_MISMATCH', 'INVALID_PATH', 'UNAUTHORIZED', 'BACKUP_FAILED', 'PROTECTION_FAILED', 'DESTINATION_EXISTS', 'NETWORK_ERROR', 'HTTP_ERROR', 'INVALID_RESPONSE', 'CHAT_LOADING']);
+export function captureCallers(origin) {
+    const descriptor = Object.getOwnPropertyDescriptor(Error, 'stackTraceLimit');
+    let stack;
+    try {
+        // V8 defaults to ten frames: transport wrappers can occupy them all.
+        // Raise the bound only for this synchronous capture, then restore it.
+        try { Error.stackTraceLimit = 80; } catch (_) {}
+        stack = new Error().stack;
+    } finally {
+        try {
+            if (descriptor) Object.defineProperty(Error, 'stackTraceLimit', descriptor);
+            else delete Error.stackTraceLimit;
+        } catch (_) {}
+    }
+    return sanitizeCallers(stack, origin);
+}
+const codes = new Set(['INVALID_BODY', 'READ_FAILED', 'INVALID_CHAT', 'INVALID_HEADER', 'CHAT_SHRANK', 'STALE_CHAT', 'RELOAD_REQUIRED', 'CHAT_ID_MISMATCH', 'INVALID_PATH', 'UNAUTHORIZED', 'BACKUP_FAILED', 'PROTECTION_FAILED', 'DESTINATION_EXISTS', 'NETWORK_ERROR', 'HTTP_ERROR', 'INVALID_RESPONSE', 'CHAT_LOADING', 'CHAT_LOADING_METADATA_CONFLICT']);
 function identityState(value, group) {
     if (group) return 'not-applicable';
     if (value === undefined || value === null || value === '') return 'missing';
@@ -102,6 +119,7 @@ export function createDiagnostics(getContext, getCurrentKey, changed = () => {})
                     incomingMessageCount: Array.isArray(body.chat) ? Math.max(0, body.chat.length - (group ? 0 : 1)) : null,
                     incomingIdentity: identityState(incoming, group),
                     incomingMetadataKeyCount: !group && body.chat?.[0]?.chat_metadata && typeof body.chat[0].chat_metadata === 'object' ? Object.keys(body.chat[0].chat_metadata).length : null,
+                    metadataComparedWithBaseline: group ? 'not-applicable' : metadataRelation(body.chat?.[0]?.chat_metadata, baseline?.metadata),
                     identityComparedWithLastRead: comparison(previous, incoming, group),
                 } : {}),
             });
@@ -120,8 +138,11 @@ export function createDiagnostics(getContext, getCurrentKey, changed = () => {})
         },
         saved(request) { append(request, 'save-ok'); changed(); },
         deferred(request) { append(request, 'empty-save-waiting-for-read'); changed(); },
-        skipped(request, count) {
-            append(request, 'loading-empty-save-skipped', { saved: false, loadedMessageCount: count });
+        metadataChecked(request, relation) {
+            append(request, 'empty-save-metadata-checked', { metadataComparedWithBaseline: relation });
+        },
+        skipped(request, count, stale = false) {
+            append(request, stale ? 'stale-empty-save-skipped' : 'loading-empty-save-skipped', { saved: false, loadedMessageCount: count });
             changed();
         },
         failed(request, code, status, diagnostic) {
