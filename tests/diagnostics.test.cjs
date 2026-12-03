@@ -1,6 +1,39 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
+test('caller tracing exports only same-origin script paths and source positions',async()=>{
+    const {sanitizeCallers}=await import('../diagnostics.js');
+    const stack=`Error: PRIVATE MESSAGE
+    at guarded (https://PRIVATE-HOST.test/scripts/extensions/third-party/chat-safe/storage-guard.js:80:30)
+    at saveChat (https://PRIVATE-HOST.test/script.js?token=PRIVATE-KEY:7451:30)
+    at async extension (https://PRIVATE-HOST.test/scripts/extensions/third-party/example/index.js?api_key=PRIVATE-KEY:20:5)
+    at other (https://another.test/scripts/extensions/third-party/other/index.js:30:4)
+    at local (file:///home/PRIVATE-USER/script.js:40:2)
+    at data (https://PRIVATE-HOST.test/data/PRIVATE-CHAT.jsonl:50:4)
+    at anonymous (data:text/javascript,PRIVATE-TEXT:10:2)
+    at saveChat (https://PRIVATE-HOST.test/script.js:7451:30)`;
+    const result=sanitizeCallers(stack,'https://private-host.test');
+    assert.deepEqual(result,[{source:'script.js',line:7451,column:30},{source:'scripts/extensions/third-party/example/index.js',line:20,column:5}]);
+    assert.ok(!JSON.stringify(result).includes('PRIVATE'));
+    const many=Array.from({length:20},(_,i)=>`f@https://private-host.test/scripts/module${i}.js:${i+1}:1`).join('\n');
+    assert.equal(sanitizeCallers(many,'https://private-host.test').length,8);
+    assert.deepEqual(sanitizeCallers(undefined,'https://private-host.test'),[]);
+});
+
+test('dispatch state stays distinct from the later request-inspection state',async()=>{
+    const {createDiagnostics}=await import('../diagnostics.js');
+    const ctx={chat:[]};let key='room-before';
+    const log=createDiagnostics(()=>ctx,()=>key);
+    const dispatch=log.captureDispatch();
+    ctx.chat=[{mes:'PRIVATE TEXT'}];key='room-after';
+    log.start('room-before',false,false,{chat:[{chat_metadata:{}}]},null,dispatch,[]);
+    const event=log.report().events.at(-1);
+    assert.equal(event.dispatchMessageCount,0);assert.equal(event.currentMessageCount,1);
+    assert.equal(event.dispatchRoomMatches,true);assert.equal(event.currentRoomMatches,false);
+    assert.ok(event.requestInspectionMilliseconds>=0);
+    assert.ok(!JSON.stringify(log.report()).includes('room-before'));
+});
+
 test('diagnostic ring is private, ordered, bounded and retains the most recent failure', async () => {
     const { createDiagnostics } = await import('../diagnostics.js');
     const ctx = { chat: [{ mes: 'SECRET TEXT' }] };
