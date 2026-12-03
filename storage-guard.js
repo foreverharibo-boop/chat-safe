@@ -1,6 +1,6 @@
 // HTTP protection is separate from the optional UI transition lock.
 // Server companion closes the read/check/write race and retains recovery files.
-import { createDiagnostics } from './diagnostics.js';
+import { createDiagnostics, sanitizeCallers } from './diagnostics.js';
 
 export function installStorageGuard(onChange = () => {}) {
   if (window.__chatSafeStorage) return window.__chatSafeStorage;
@@ -67,12 +67,19 @@ export function installStorageGuard(onChange = () => {}) {
     try { request = new Request(input, init); url = new URL(request.url); }
     catch (_) { return Reflect.apply(original, this, [input, init]); }
     if (url.origin !== location.origin || request.method !== 'POST' || !paths.has(url.pathname)) return Reflect.apply(original, this, [input, init]);
+    // Capture before the first await; later JSON inspection can run after a chat
+    // transition and otherwise obscure the state at the original fetch call.
+    const dispatch = observe('captureDispatch');
+    let callers = [];
+    if (url.pathname.endsWith('/save')) {
+      try { callers = sanitizeCallers(new Error().stack, location.origin); } catch (_) {}
+    }
     let body;
     try { body = JSON.parse(await request.clone().text()); }
     catch (_) { return rejected('INVALID_BODY', '채팅 요청을 확인할 수 없어 전송을 막았습니다.'); }
     const key = keyFor(url.pathname, body), group = url.pathname.includes('/group/'), read = url.pathname.endsWith('/get');
     const baseline = baselines.get(key);
-    const trace = observe('start', key, read, group, body, baseline);
+    const trace = observe('start', key, read, group, body, baseline, dispatch, callers);
     const readTicket = read ? beginRead(key) : null;
     if (!read) {
       if (failed.has(key)) return rejected('READ_FAILED', '읽기에 실패한 방의 저장을 막았습니다. 채팅을 정상적으로 다시 불러와 주세요.', trace);

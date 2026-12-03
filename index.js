@@ -41,7 +41,7 @@ export function init() {
                 <div id="chat-safe-snapshots"></div>
                 <details id="chat-safe-diagnostics">
                     <summary>진단 로그 보기</summary>
-                    <p>오류는 자동으로 기록됩니다. 최근 100건과 마지막 오류 기록을 복사할 수 있습니다. 대화 본문·방 이름·API 키는 포함하지 않으며, 새로고침하면 초기화됩니다.</p>
+                    <p>오류와 확인 가능한 저장 호출 코드 위치를 자동 기록합니다. 최근 100건과 마지막 오류 기록을 복사할 수 있습니다. 대화 본문·방 이름·API 키는 포함하지 않으며, 새로고침하면 초기화됩니다.</p>
                     <p id="chat-safe-diagnostic-summary" role="status"></p>
                     <div class="chat-safe-actions">
                         <button type="button" class="menu_button" id="chat-safe-copy-log">진단 로그 복사</button>
@@ -112,6 +112,12 @@ function renderDiagnostics() {
     if (failure) {
         const diagnostic = failure.error.serverDiagnostic;
         summary = `마지막 오류: ${failure.error.code}`;
+        if (failure.error.code === 'CHAT_SHRANK') {
+            const start = failure.events.find(event => event.request === failure.error.request && event.event === 'save-start');
+            if (start) summary += ` · 화면 ${start.currentMessageCount ?? '?'}개 / 저장 요청 ${start.incomingMessageCount ?? '?'}개: 대화가 줄어드는 저장을 차단했습니다.`;
+            const recovered = report.events.find(event => event.sequence > failure.error.sequence && event.room === failure.error.room && event.event === 'save-ok');
+            if (recovered) summary += ' 이후 같은 방의 정상 저장이 성공했습니다.';
+        }
         if (failure.error.code === 'CHAT_ID_MISMATCH') {
             if (diagnostic?.identityComparison) {
                 const reasons = { 'incoming-missing': '저장 요청에 방 식별값이 없습니다.', 'different': '서버 파일과 저장 요청의 방 식별값이 다릅니다.', 'invalid-type': '저장 요청의 방 식별값 형식이 올바르지 않습니다.' };
