@@ -39,10 +39,22 @@ export function init() {
                 </div>
                 <p id="chat-safe-last-message" role="status"></p>
                 <div id="chat-safe-snapshots"></div>
+                <details id="chat-safe-diagnostics">
+                    <summary>진단 로그 보기</summary>
+                    <p>오류는 자동으로 기록됩니다. 최근 100건과 마지막 오류 기록을 복사할 수 있습니다. 대화 본문·방 이름·API 키는 포함하지 않으며, 새로고침하면 초기화됩니다.</p>
+                    <p id="chat-safe-diagnostic-summary" role="status"></p>
+                    <div class="chat-safe-actions">
+                        <button type="button" class="menu_button" id="chat-safe-copy-log">진단 로그 복사</button>
+                    </div>
+                    <textarea id="chat-safe-diagnostic-output" class="text_pole" readonly aria-label="챗 세이프 진단 로그" spellcheck="false"></textarea>
+                    <p id="chat-safe-copy-status" role="status"></p>
+                </details>
                 <details><summary>서버 보호 설치 방법</summary>
-                    <p>실리태번 폴더에서 아래 명령을 실행한 뒤 서버를 재시작해 주세요. 업데이트 후에도 같은 명령으로 서버 보호를 갱신할 수 있습니다.</p>
+                    <p>실리태번 폴더에서 설치 위치에 맞는 명령을 실행한 뒤 서버를 재시작해 주세요. 기본 사용자에게 설치한 경우:</p>
+                    <code>node data/default-user/extensions/chat-safe/scripts/install-server.cjs</code>
+                    <p>전체 사용자용으로 설치한 경우:</p>
                     <code>node public/scripts/extensions/third-party/chat-safe/scripts/install-server.cjs</code>
-                    <p>확장 폴더 이름이 다르면 해당 이름으로 바꿔 주세요. 복구본은 자동으로 지우지 않으므로 저장 공간이 늘어날 수 있습니다.</p>
+                    <p>사용자·확장 폴더 이름이 다르면 실제 경로로 바꿔 주세요. 서버 보호 업데이트에도 같은 명령을 사용합니다. 복구본은 자동으로 지우지 않으므로 저장 공간이 늘어날 수 있습니다.</p>
                 </details>
             </div>
         </div>`;
@@ -57,6 +69,20 @@ export function init() {
     panel.querySelector('#chat-safe-refresh').addEventListener('click', () => storage.refreshStatus());
     panel.querySelector('#chat-safe-backups').addEventListener('click', () => storage.showSnapshots(panel.querySelector('#chat-safe-snapshots')).catch(showError));
     panel.querySelector('#chat-safe-approve').addEventListener('click', () => storage.approvePending().catch(showError));
+    panel.querySelector('#chat-safe-diagnostics').addEventListener('toggle', () => renderDiagnostics());
+    panel.querySelector('#chat-safe-copy-log').addEventListener('click', async () => {
+        const output = panel.querySelector('#chat-safe-diagnostic-output');
+        const status = panel.querySelector('#chat-safe-copy-status');
+        const report = storage.diagnosticReport();
+        output.value = report;
+        let copied = false;
+        try { await navigator.clipboard.writeText(report); copied = true; }
+        catch (_) {
+            output.focus(); output.select(); output.setSelectionRange(0, output.value.length);
+            try { copied = document.execCommand('copy'); } catch (_) {}
+        }
+        status.textContent = copied ? '진단 로그를 복사했습니다.' : '자동 복사를 사용할 수 없습니다. 선택된 로그를 길게 눌러 복사해 주세요.';
+    });
     storage.refreshStatus();
 }
 
@@ -73,6 +99,31 @@ function renderStatus(status) {
     if (approval) approval.hidden = !status.pending;
     const last = document.getElementById('chat-safe-last-message');
     if (last) last.textContent = status.lastMessage;
+    renderDiagnostics();
+}
+
+function renderDiagnostics() {
+    const details = document.getElementById('chat-safe-diagnostics');
+    if (!details?.open || !storage) return;
+    const text = storage.diagnosticReport();
+    const report = JSON.parse(text);
+    const failure = report.lastFailure;
+    let summary = '아직 기록된 오류가 없습니다. 문제의 채팅을 연 뒤 이 로그를 복사해 주세요.';
+    if (failure) {
+        const diagnostic = failure.error.serverDiagnostic;
+        summary = `마지막 오류: ${failure.error.code}`;
+        if (failure.error.code === 'CHAT_ID_MISMATCH') {
+            if (diagnostic?.identityComparison) {
+                const reasons = { 'incoming-missing': '저장 요청에 방 식별값이 없습니다.', 'different': '서버 파일과 저장 요청의 방 식별값이 다릅니다.', 'invalid-type': '저장 요청의 방 식별값 형식이 올바르지 않습니다.' };
+                summary += ' · 서버 확인: ' + reasons[diagnostic.identityComparison];
+            } else {
+                summary += ' · 서버 상세 비교 정보가 없습니다. 서버 보호를 업데이트하면 식별값 누락과 불일치를 구분할 수 있습니다.';
+            }
+        }
+    }
+    details.querySelector('#chat-safe-diagnostic-summary').textContent = summary;
+    const output = details.querySelector('#chat-safe-diagnostic-output');
+    if (document.activeElement !== output) output.value = text;
 }
 
 export function dispose() {

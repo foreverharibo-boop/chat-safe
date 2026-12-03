@@ -112,3 +112,21 @@ test('real module disable/re-enable restores fetch chain and normal save still w
   const f=await fixture(t);const p=await f.page();await p.evaluate(()=>{extension.dispose();extension.init();});
   await p.evaluate(()=>read());assert.equal((await p.evaluate(data=>save(data),makeChat(6))).status,200);
 });
+test('settings expose readable identity diagnostics and copy only the sanitized report',async t=>{
+  const f=await fixture(t);const p=await f.page();await p.evaluate(()=>read());
+  const missing=makeChat(5);delete missing[0].chat_metadata.integrity;
+  assert.equal((await p.evaluate(data=>save(data),missing)).data.code,'CHAT_ID_MISMATCH');
+  await p.click('#chat-safe-diagnostics summary');
+  await p.waitForFunction(()=>document.getElementById('chat-safe-diagnostic-summary').textContent.includes('저장 요청에 방 식별값이 없습니다'));
+  await p.evaluate(()=>Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async text=>{window.copiedDiagnostic=text;}}}));
+  await p.click('#chat-safe-copy-log');
+  const copied=await p.evaluate(()=>window.copiedDiagnostic);
+  assert.equal(JSON.parse(copied).lastFailure.error.serverDiagnostic.identityComparison,'incoming-missing');
+  for(const secret of ['same-room','message 0','char.png']) assert.ok(!copied.includes(secret));
+  // HTTP/WebView fallback selects the same report for manual copy if clipboard APIs fail.
+  await p.evaluate(()=>{Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async()=>{throw Error('unavailable');}}});document.execCommand=()=>false;});
+  await p.click('#chat-safe-copy-log');
+  await p.waitForFunction(()=>document.getElementById('chat-safe-copy-status').textContent.includes('길게 눌러'));
+  const selection=await p.locator('#chat-safe-diagnostic-output').evaluate(el=>({start:el.selectionStart,end:el.selectionEnd,length:el.value.length}));
+  assert.deepEqual(selection,{start:0,end:selection.length,length:selection.length});
+});

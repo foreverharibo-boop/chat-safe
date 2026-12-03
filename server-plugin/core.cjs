@@ -2,7 +2,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const VERSION = '1.1.0';
+const VERSION = '1.1.1';
 const hash = value => crypto.createHash('sha256').update(value).digest('hex');
 const object = value => value && typeof value === 'object' && !Array.isArray(value);
 class ProtectionError extends Error {
@@ -175,7 +175,22 @@ function createProtection() {
               const previous = validateChat(old.chat, target.group);
               const oldIdentity = !target.group && old.chat[0]?.chat_metadata?.integrity;
               const newIdentity = !target.group && incoming[0]?.chat_metadata?.integrity;
-              if (oldIdentity && newIdentity !== oldIdentity) fail('CHAT_ID_MISMATCH', '다른 채팅의 내용이 이 방에 저장되려 해서 차단했습니다.');
+              if (oldIdentity && newIdentity !== oldIdentity) {
+                const state = value => value == null || value === '' ? 'missing' : typeof value === 'string' ? 'present' : 'invalid-type';
+                const incomingIdentity = state(newIdentity);
+                const identityComparison = incomingIdentity === 'missing' ? 'incoming-missing' : incomingIdentity === 'invalid-type' ? 'invalid-type' : 'different';
+                const message = identityComparison === 'incoming-missing'
+                  ? '저장 요청에 방 식별값이 없어 저장을 차단했습니다. 챗 세이프의 진단 로그를 확인해 주세요.'
+                  : identityComparison === 'invalid-type'
+                    ? '저장 요청의 방 식별값 형식이 올바르지 않아 차단했습니다. 챗 세이프의 진단 로그를 확인해 주세요.'
+                    : '서버 파일과 저장 요청의 방 식별값이 달라 저장을 차단했습니다. 챗 세이프의 진단 로그를 확인해 주세요.';
+                fail('CHAT_ID_MISMATCH', message, 409, { diagnostic: {
+                  storedIdentity: state(oldIdentity), incomingIdentity, identityComparison,
+                  storedMessageCount: previous.length, incomingMessageCount: messages.length,
+                  contentMatchesStored: revision([old.chat[0], ...messages], false) === old.revision,
+                  expectedRevisionMatchesStored: expected ? expected === old.revision : null,
+                } });
+              }
               // Save original bytes, even when refusing a reset. force:true cannot bypass protection.
               if (revision(incoming, target.group) !== old.revision) preserve(target, old.raw);
               if (messages.length < previous.length) reductionApproval(req, target, old, incoming);

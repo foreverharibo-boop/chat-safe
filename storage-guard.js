@@ -1,11 +1,16 @@
 // HTTP protection is separate from the optional UI transition lock.
 // Server companion closes the read/check/write race and retains recovery files.
+import { createDiagnostics } from './diagnostics.js';
+
 export function installStorageGuard(onChange = () => {}) {
   if (window.__chatSafeStorage) return window.__chatSafeStorage;
   const original = window.fetch;
   const baselines = new Map(), failed = new Set();
   let disposed = false, pending = null, server = null, lastMessage = '', notices = 0;
   const getContext = () => window.SillyTavern?.getContext?.();
+  const diagnostics = createDiagnostics(getContext, currentKey, () => onChange(api.status()));
+  // Logging must never change whether a request is sent, saved or blocked.
+  function observe(method, ...args) { try { return diagnostics[method](...args); } catch (_) { return null; } }
   const paths = new Set(['/api/chats/get', '/api/chats/save', '/api/chats/group/get', '/api/chats/group/save']);
   function keyFor(url, body) { return JSON.stringify(url.includes('/group/') ? ['group', String(body.id)] : ['chat', body.avatar_url, body.file_name]); }
   const rows = (chat, group) => group ? chat : chat.slice(1);
@@ -20,7 +25,8 @@ export function installStorageGuard(onChange = () => {}) {
     }
     onChange(api.status());
   }
-  function rejected(code, message) {
+  function rejected(code, message, trace = null) {
+    observe('failed', trace, code, 409);
     changed(message);
     return new Response(JSON.stringify({ error: 'chat_safe', code, message }), { status: 409, headers: { 'Content-Type': 'application/json' } });
   }
@@ -35,12 +41,13 @@ export function installStorageGuard(onChange = () => {}) {
     catch (_) { return rejected('INVALID_BODY', '채팅 요청을 확인할 수 없어 전송을 막았습니다.'); }
     const key = keyFor(url.pathname, body), group = url.pathname.includes('/group/'), read = url.pathname.endsWith('/get');
     const baseline = baselines.get(key);
+    const trace = observe('start', key, read, group, body, baseline);
     if (!read) {
-      if (failed.has(key)) return rejected('READ_FAILED', '읽기에 실패한 방의 저장을 막았습니다. 채팅을 정상적으로 다시 불러와 주세요.');
-      if (!valid(body.chat, group)) return rejected('INVALID_CHAT', '올바르지 않은 채팅 저장을 막았습니다.');
+      if (failed.has(key)) return rejected('READ_FAILED', '읽기에 실패한 방의 저장을 막았습니다. 채팅을 정상적으로 다시 불러와 주세요.', trace);
+      if (!valid(body.chat, group)) return rejected('INVALID_CHAT', '올바르지 않은 채팅 저장을 막았습니다.', trace);
       // With a server companion, a reduction gets a bound, one-use approval token.
       if (!baseline?.revision && baseline && rows(body.chat, group).length < baseline.count) {
-        return rejected('CHAT_SHRANK', '대화가 줄어드는 저장을 막았습니다. 의도한 삭제를 확인하려면 서버 보호를 설치해 주세요.');
+        return rejected('CHAT_SHRANK', '대화가 줄어드는 저장을 막았습니다. 의도한 삭제를 확인하려면 서버 보호를 설치해 주세요.', trace);
       }
       if (baseline?.revision) request.headers.set('X-Chat-Safe-Revision', baseline.revision);
       request.headers.set('X-Chat-Safe-Client', '1');
@@ -48,12 +55,14 @@ export function installStorageGuard(onChange = () => {}) {
     const retryRequest = !read ? request.clone() : null;
     let response;
     try { response = await Reflect.apply(original, this, [request]); }
-    catch (error) { if (read) failed.add(key); notifyFailure('채팅 연결이 끊겼습니다. 읽기 실패 뒤의 자동 저장을 차단합니다.'); throw error; }
+    catch (error) { observe('failed', trace, 'NETWORK_ERROR', null); if (read) failed.add(key); notifyFailure('채팅 연결이 끊겼습니다. 읽기 실패 뒤의 자동 저장을 차단합니다.'); throw error; }
+    observe('headers', trace, response);
     const revision = response.headers.get('X-Chat-Safe-Revision');
     if (!response.ok) {
       if (read) failed.add(key);
       let error;
       try { error = await response.clone().json(); } catch (_) {}
+      observe('failed', trace, error?.error === 'chat_safe' ? error.code : 'HTTP_ERROR', response.status, error?.error === 'chat_safe' ? error.diagnostic : null);
       if (error?.error === 'chat_safe') {
         if (!read && error.approval) pending = { request: retryRequest, key, body, group, ...error };
         changed(error.message);
@@ -65,14 +74,16 @@ export function installStorageGuard(onChange = () => {}) {
       response.json = async () => {
         let data;
         try { data = await json(); }
-        catch (error) { failed.add(key); changed('채팅 응답을 읽지 못해 자동 초기화를 막았습니다.'); throw error; }
+        catch (error) { observe('failed', trace, 'INVALID_RESPONSE', response.status); failed.add(key); changed('채팅 응답을 읽지 못해 자동 초기화를 막았습니다.'); throw error; }
         // Old ST uses {} for a nonexistent chat. Never accept it after seeing a populated chat.
         const legacyEmpty = data && !Array.isArray(data) && Object.keys(data).length === 0;
         if ((!valid(data, group) && !legacyEmpty) || ((legacyEmpty || data.length === 0) && baseline?.count > 0)) {
+          observe('failed', trace, 'INVALID_RESPONSE', response.status);
           failed.add(key); changed('기존 대화가 빈 응답으로 바뀌었습니다. 첫 인사로 덮어쓰지 않도록 저장을 막았습니다.');
           throw new Error('CHAT_SAFE_READ_FAILED');
         }
         const count = legacyEmpty ? 0 : rows(data, group).length;
+        observe('parsed', trace, legacyEmpty ? [] : data, count);
         // A background read must not advance a loaded tab's save revision.
         const record = { count, revision, data: legacyEmpty ? [] : rows(data, group) };
         if (!baselines.has(key)) baselines.set(key, record);
@@ -87,6 +98,7 @@ export function installStorageGuard(onChange = () => {}) {
     } else {
       baselines.set(key, { count: rows(body.chat, group).length, revision, data: rows(body.chat, group) });
       if (pending?.key === key) pending = null;
+      observe('saved', trace);
       changed();
     }
     return response;
@@ -117,6 +129,7 @@ export function installStorageGuard(onChange = () => {}) {
   }
   const api = window.__chatSafeStorage = {
     status: () => ({ server, pending: pending ? { before: pending.before, after: pending.after } : null, lastMessage }),
+    diagnosticReport: () => JSON.stringify(diagnostics.report(server), null, 2),
     async refreshStatus() {
       try { server = await (await pluginRequest('status')).json(); }
       catch (_) { server = { active: false }; }
@@ -131,11 +144,17 @@ export function installStorageGuard(onChange = () => {}) {
       if (!window.confirm(`메시지가 ${saved.before}개에서 ${saved.after}개로 줄어듭니다. 직접 삭제한 경우에만 확인하세요.\n기존 대화는 복구본으로 보관한 뒤 저장합니다.\n이 변경을 저장할까요?`)) return;
       const request = new Request(saved.request);
       request.headers.set('X-Chat-Safe-Approval', saved.approval);
-      const response = await original(request);
-      const data = await response.json();
-      if (!response.ok) { pending = null; changed(data.message); throw new Error(data.message || '변경이 저장되지 않았습니다.'); }
+      const trace = observe('start', saved.key, false, saved.group, saved.body, baselines.get(saved.key));
+      let response, data;
+      try {
+        response = await original(request);
+        observe('headers', trace, response);
+        data = await response.json();
+      } catch (error) { observe('failed', trace, response ? 'INVALID_RESPONSE' : 'NETWORK_ERROR', response?.status); throw error; }
+      if (!response.ok) { observe('failed', trace, data.code, response.status, data.diagnostic); pending = null; changed(data.message); throw new Error(data.message || '변경이 저장되지 않았습니다.'); }
       baselines.set(saved.key, { count: rows(saved.body.chat, saved.group).length, data: rows(saved.body.chat, saved.group), revision: response.headers.get('X-Chat-Safe-Revision') });
       pending = null; changed('확인한 변경을 저장했습니다. 이전 내용은 복구본에 남아 있습니다.');
+      observe('saved', trace);
     },
     async showSnapshots(container) {
       const selected = target();
