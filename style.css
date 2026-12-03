@@ -13,3 +13,4 @@
 #chat-safe-snapshots button { display: block; width: 100%; text-align: start; }
 #chat-safe-settings code { overflow-wrap: anywhere; white-space: normal; }
 #chat-safe-approve[hidden] { display: none; }
+#chat-safe-diagnostic-output { width: 100%; box-sizing: border-box; min-height: 12em; resize: vertical; font-family: monospace; font-size: 0.8em; white-space: pre; overflow: auto; }

@@ -27,7 +27,7 @@ async function init(router) {
   }
   router.get('/status', (req, res) => {
     if (!req.user?.profile?.handle) return res.sendStatus(401);
-    res.json({ version: VERSION, active: installed.every(e => e.handler.handle === e.wrapped), routes, snapshots: 'before-write', retention: 'manual' });
+    res.json({ version: VERSION, active: installed.every(e => e.handler.handle === e.wrapped), routes, snapshots: 'before-write', retention: 'manual', identityDiagnostics: true });
   });
   router.post('/snapshots', protection.list);
   router.post('/download', protection.download);

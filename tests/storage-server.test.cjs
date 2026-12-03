@@ -104,6 +104,28 @@ test('cross-chat identity mismatches remain blocked even when force is set', asy
   const f=fixture(t);f.write(f.data(5));const wrong=f.data(5);wrong[0].chat_metadata.integrity='room-b';
   assert.equal((await f.request('/save',wrong,{}, {force:true})).body.code,'CHAT_ID_MISMATCH');
 });
+test('identity diagnostics distinguish missing, changed and invalid values without exposing chat data', async t => {
+  for (const [identity, reason] of [[undefined, 'incoming-missing'], ['private-other-id', 'different'], [123, 'invalid-type']]) {
+    const f=fixture(t); const original=f.data(5); original[0].chat_metadata.integrity='private-original-id';
+    original[1].mes='PRIVATE CHAT TEXT'; f.write(original); const raw=load(f.target).raw;
+    const incoming=structuredClone(original);
+    if(identity===undefined) delete incoming[0].chat_metadata.integrity;
+    else incoming[0].chat_metadata.integrity=identity;
+    const result=await f.request('/save',incoming,{'x-chat-safe-revision':revision(original),'x-chat-safe-client':'1'}, {force:true});
+    assert.equal(result.statusCode,409); assert.equal(result.body.code,'CHAT_ID_MISMATCH');
+    const diagnostic=result.body.diagnostic;
+    assert.equal(diagnostic.identityComparison,reason);
+    assert.equal(diagnostic.contentMatchesStored,true);
+    assert.equal(diagnostic.expectedRevisionMatchesStored,true);
+    assert.equal(diagnostic.storedMessageCount,5); assert.equal(diagnostic.incomingMessageCount,5);
+    for(const secret of ['private-original-id','private-other-id','PRIVATE CHAT TEXT',f.body.file_name,f.body.avatar_url]) assert.ok(!JSON.stringify(result.body).includes(secret));
+    assert.equal(load(f.target).raw,raw);
+    incoming[1].mes='different message';
+    assert.equal((await f.request('/save',incoming)).body.diagnostic.contentMatchesStored,false);
+    // Logging does not prevent a subsequent normal save with the correct identity.
+    assert.equal((await f.request('/save',original)).statusCode,200);
+  }
+});
 test('client without a loaded revision must reload existing chat, but legacy callers retain reset protection', async t => {
   const f=fixture(t);f.write(f.data(5));
   assert.equal((await f.request('/save',f.data(6),{'x-chat-safe-client':'1'})).body.code,'RELOAD_REQUIRED');
