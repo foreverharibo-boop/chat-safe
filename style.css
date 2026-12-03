@@ -3,7 +3,12 @@
 #chat-safe-settings .checkbox_label { margin: 0.25em 0 0.6em; }
 #chat-safe-settings p { font-size: 0.9em; line-height: 1.5; margin: 0.5em 0; }
 #chat-safe-settings small { display: block; line-height: 1.5; opacity: 0.7; margin-top: 0.75em; }
-.chat-safe-actions { display: flex; flex-wrap: wrap; gap: 5px; }
+#chat-safe-settings .chat-safe-actions { display: flex; flex-direction: row; flex-wrap: wrap; gap: 5px; }
+#chat-safe-settings .chat-safe-actions > .menu_button {
+    width: auto;
+    flex: 0 0 auto;
+    white-space: nowrap;
+}
 #chat-safe-snapshots { max-height: 260px; overflow: auto; }
 #chat-safe-snapshots button { display: block; width: 100%; text-align: start; }
 #chat-safe-settings code { overflow-wrap: anywhere; white-space: normal; }
