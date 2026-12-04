@@ -10,14 +10,16 @@ let browser;
 test.before(async()=>{browser=await chromium.launch({executablePath:process.env.POPUP_CHROMIUM || undefined,args:['--no-sandbox']});});
 test.after(async()=>{await browser?.close();});
 const makeChat=n=>[{chat_metadata:{integrity:'same-room'}},...Array.from({length:n},(_,i)=>({mes:'message '+i,name:'char',is_user:false,send_date:String(i)}))];
-async function fixture(t,{companion=true}={}) {
+async function fixture(t,{companion=true,group=false}={}) {
+  const route=group?'/api/chats/group':'/api/chats';
+  const operation=group?'/group':'';
   const root=fs.mkdtempSync(path.join(os.tmpdir(),'chat-safe-browser-'));
   const directories={chats:path.join(root,'chats'),groupChats:path.join(root,'group'),backups:path.join(root,'backups')};
   Object.values(directories).forEach(p=>fs.mkdirSync(p));
-  const user={directories,profile:{handle:'alice'}}, body={avatar_url:'char.png',file_name:'room'};
-  const target=targetFor({user,body},'/save');fs.mkdirSync(path.dirname(target.filename));
+  const user={directories,profile:{handle:'alice'}}, body=group?{id:'room'}:{avatar_url:'char.png',file_name:'room'};
+  const target=targetFor({user,body},operation+'/save');fs.mkdirSync(path.dirname(target.filename),{recursive:true});
   const write=data=>fs.writeFileSync(target.filename,data.map(m=>JSON.stringify(m)).join('\n'));
-  write(makeChat(5));
+  write(group?makeChat(5).slice(1):makeChat(5));
   const protection=createProtection(); let forcedRead=null, saveCalls=0, readBarrier=null;
   const server=http.createServer(async(req,res)=>{
     if(req.url==='/') {res.setHeader('Content-Type','text/html');return res.end('<div id="extensions_settings"></div><div id="chat"></div><div id="snapshots"></div>');}
@@ -31,16 +33,16 @@ async function fixture(t,{companion=true}={}) {
     if(req.url==='/api/plugins/chat-safe/status')return companion?res.json({version:VERSION,active:true,identityDiagnostics:true}):res.status(404).send('missing');
     if(req.url==='/api/plugins/chat-safe/snapshots')return protection.list(req,res);
     if(req.url==='/api/plugins/chat-safe/download')return protection.download(req,res);
-    if(req.url==='/api/chats/get' && forcedRead) return res.status(forcedRead.status).send(forcedRead.data);
-    if(req.url==='/api/chats/get') {
+    if(req.url===route+'/get' && forcedRead) return res.status(forcedRead.status).send(forcedRead.data);
+    if(req.url===route+'/get') {
       if(readBarrier)await readBarrier;
-      if(companion)return protection.wrap('/get',()=>{})(req,res,()=>{});
+      if(companion)return protection.wrap(operation+'/get',()=>{})(req,res,()=>{});
       return res.json(fs.readFileSync(target.filename,'utf8').split('\n').map(JSON.parse));
     }
-    if(req.url==='/api/chats/save') {
+    if(req.url===route+'/save') {
       saveCalls++;
       const original=async(req,res)=>{await new Promise(r=>setTimeout(r,2));write(req.body.chat);res.json({ok:true});};
-      return companion?protection.wrap('/save',original)(req,res,()=>{}):original(req,res);
+      return companion?protection.wrap(operation+'/save',original)(req,res,()=>{}):original(req,res);
     }
     res.status(404).send('not found');
   });
@@ -48,13 +50,15 @@ async function fixture(t,{companion=true}={}) {
   const context=await browser.newContext({acceptDownloads:true});
   async function page() {
     const page=await context.newPage();await page.goto(`http://127.0.0.1:${server.address().port}/`);
-    await page.evaluate(async()=>{
+    await page.evaluate(async({group,route,body})=>{
+      window.group=group;window.route=route;window.roomBody=body;
       window.ctx={chat:[],characterId:0,characters:[{avatar:'char.png'}],getCurrentChatId:()=> 'room',getRequestHeaders:()=>({'Content-Type':'application/json'}),extensionSettings:{},saveSettingsDebounced(){},eventTypes:{CHAT_CHANGED:'changed'},eventSource:{on(){},off(){}}};
+      window.ctx.groupId=group?'group-id':null;
       window.SillyTavern={getContext:()=>window.ctx};window.jQuery=fn=>fn();window.warnings=[];window.toastr={warning(...args){warnings.push(args);},info(){}};
       window.extension=await import('/extension/index.js');
-      window.read=async()=>{const r=await fetch('/api/chats/get',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({avatar_url:'char.png',file_name:'room'})});const data=await r.json();if(r.ok){ctx.chat=data.slice(1);ctx.chatMetadata=data[0]?.chat_metadata;}return {status:r.status,data};};
-      window.save=async(data)=>{ctx.chat=data.slice(1);const r=await fetch(new Request(location.origin+'/api/chats/save',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({avatar_url:'char.png',file_name:'room',chat:data})}));return {status:r.status,data:await r.json()};};
-    });
+      window.read=async()=>{const r=await fetch(route+'/get',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});const data=await r.json();if(r.ok){ctx.chat=group?data:data.slice(1);ctx.chatMetadata=data[0]?.chat_metadata;}return {status:r.status,data};};
+      window.save=async(data)=>{ctx.chat=group?data:data.slice(1);const r=await fetch(new Request(location.origin+route+'/save',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...body,chat:data})}));return {status:r.status,data:await r.json()};};
+    },{group,route,body});
     return page;
   }
   t.after(async()=>{await context.close();await new Promise(resolve=>server.close(resolve));fs.rmSync(root,{recursive:true,force:true});});
@@ -68,6 +72,79 @@ test('browser-to-server greeting reset is blocked; explicit matching deletion ca
   p.once('dialog',dialog=>dialog.accept());await p.click('#chat-safe-approve');
   await p.waitForFunction(()=>document.getElementById('chat-safe-approve').hidden);
   assert.equal(fs.readFileSync(f.target.filename,'utf8').split('\n').length,2);
+});
+for (const companion of [true,false]) {
+  for (const count of [4,0]) {
+    test(`confirmed deletion saves before ST receives the response (server=${companion}, remaining=${count})`,async t=>{
+      const f=await fixture(t,{companion}),p=await f.page();await p.evaluate(()=>read());
+      const before=fs.readFileSync(f.target.filename,'utf8');
+      let prompts=0;
+      p.on('dialog',async dialog=>{
+        prompts++;assert.match(dialog.message(),new RegExp(`5개에서 ${count}개`));
+        await dialog.accept();
+      });
+      const result=await p.evaluate(async data=>{
+        const saved=await save(data);
+        // Model callers that reload after a failed save.
+        if(saved.status!==200)await read();
+        return {saved,count:ctx.chat.length,pending:window.__chatSafeStorage.status().pending};
+      },makeChat(count));
+      assert.equal(result.saved.status,200);assert.equal(result.count,count);assert.equal(result.pending,null);
+      assert.equal(prompts,1);assert.equal(f.saveCalls,companion?2:1);
+      assert.deepEqual(fs.readFileSync(f.target.filename,'utf8').split('\n').map(JSON.parse),makeChat(count));
+      // Reload retains the deletion, and the next ordinary save uses the new revision.
+      await p.evaluate(()=>read());assert.equal(await p.evaluate(()=>ctx.chat.length),count);
+      assert.equal((await p.evaluate(data=>save(data),makeChat(count+1))).status,200);
+      assert.equal(prompts,1);
+      if(companion) {
+        await p.click('#chat-safe-backups');await p.waitForSelector('#chat-safe-snapshots button');
+        const entries=await p.evaluate(async()=>{
+          const body={avatar_url:'char.png',file_name:'room'};
+          const r=await fetch('/api/plugins/chat-safe/snapshots',{method:'POST',body:JSON.stringify(body)});
+          const list=await r.json();
+          return Promise.all(list.snapshots.map(async entry=>(await fetch('/api/plugins/chat-safe/download',{
+            method:'POST',body:JSON.stringify({...body,snapshot:entry.id})})).text()));
+        });
+        assert.ok(entries.includes(before));
+      }
+    });
+  }
+  test(`cancelled deletion never saves or reports success (server=${companion})`,async t=>{
+    const f=await fixture(t,{companion}),p=await f.page();await p.evaluate(()=>read());
+    const before=fs.readFileSync(f.target.filename,'utf8');let prompts=0;
+    p.on('dialog',async dialog=>{prompts++;await dialog.dismiss();});
+    const result=await p.evaluate(data=>save(data),makeChat(4));
+    assert.equal(result.status,409);assert.equal(prompts,1);
+    assert.equal(f.saveCalls,companion?1:0);assert.equal(fs.readFileSync(f.target.filename,'utf8'),before);
+  });
+}
+test('background reduction cannot prompt or replay a payload that differs from the screen',async t=>{
+  const f=await fixture(t),p=await f.page();await p.evaluate(()=>read());let prompts=0;
+  p.on('dialog',async dialog=>{prompts++;await dialog.accept();});
+  const result=await p.evaluate(async data=>{
+    const r=await fetch('/api/chats/save',{method:'POST',body:JSON.stringify({avatar_url:'char.png',file_name:'room',chat:data})});
+    return {status:r.status,data:await r.json()};
+  },makeChat(1));
+  assert.equal(result.status,409);assert.equal(prompts,0);assert.equal(f.saveCalls,1);
+  assert.equal(fs.readFileSync(f.target.filename,'utf8').split('\n').length,6);
+});
+test('group-chat deletion can be confirmed and stays deleted after reload',async t=>{
+  const f=await fixture(t,{group:true}),p=await f.page();await p.evaluate(()=>read());let prompts=0;
+  p.on('dialog',async dialog=>{prompts++;await dialog.accept();});
+  assert.equal((await p.evaluate(data=>save(data),makeChat(4).slice(1))).status,200);assert.equal(prompts,1);
+  assert.equal((await p.evaluate(()=>read())).data.length,4);
+  assert.equal((await p.evaluate(data=>save(data),makeChat(5).slice(1))).status,200);
+  assert.equal(prompts,1);
+});
+test('approval stays bound to the original revision when another tab saves during confirmation',async t=>{
+  const f=await fixture(t),a=await f.page(),b=await f.page();await a.evaluate(()=>read());await b.evaluate(()=>read());
+  let prompts=0;
+  a.on('dialog',async dialog=>{
+    prompts++;assert.equal((await b.evaluate(data=>save(data),makeChat(6))).status,200);await dialog.accept();
+  });
+  const result=await a.evaluate(data=>save(data),makeChat(4));
+  assert.equal(result.status,409);assert.equal(result.data.code,'STALE_CHAT');assert.equal(prompts,1);
+  assert.deepEqual(fs.readFileSync(f.target.filename,'utf8').split('\n').map(JSON.parse),makeChat(6));
 });
 test('two browser tabs cannot overwrite each other; background reads do not refresh stale revision',async t=>{
   const f=await fixture(t);const a=await f.page(),b=await f.page();await a.evaluate(()=>read());await b.evaluate(()=>read());

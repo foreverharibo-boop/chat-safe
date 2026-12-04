@@ -32,6 +32,7 @@ export function init() {
                 <b>채팅 저장 보호</b>
                 <p id="chat-safe-server-status">서버 보호 연결을 확인하고 있습니다.</p>
                 <p>저장 보호는 채팅 전환 보호와 별개입니다. 서버 보호를 설치하면 읽기 실패·대화 감소·다른 창의 이전 내용 덮어쓰기를 검사하고, 변경 전 복구본을 보관합니다.</p>
+                <p>메시지를 삭제하면 저장 전에 확인창이 나타납니다. 직접 삭제한 내용이 맞으면 확인을 눌러 저장해 주세요.</p>
                 <div class="chat-safe-actions">
                     <button type="button" class="menu_button" id="chat-safe-refresh">연결 다시 확인</button>
                     <button type="button" class="menu_button" id="chat-safe-backups">현재 방 복구본</button>

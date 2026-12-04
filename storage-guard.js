@@ -33,6 +33,19 @@ export function installStorageGuard(onChange = () => {}) {
     return new Response(JSON.stringify({ error: 'chat_safe', code, message }), { status: 409, headers: { 'Content-Type': 'application/json' } });
   }
   function notifyFailure(message) { changed(message); }
+  function matchesCurrentSave(key, body, group) {
+    const ctx = getContext();
+    return !disposed && !failed.has(key) && !loading.has(key) && currentKey(ctx) === key
+      && sameMessages(ctx?.chat, rows(body.chat, group));
+  }
+  function confirmReduction(before, after, backedUp) {
+    // A denied/unavailable native dialog must never count as consent.
+    try {
+      return window.confirm(`메시지가 ${before}개에서 ${after}개로 줄어듭니다. 직접 삭제한 경우에만 확인하세요.\n${backedUp
+        ? '기존 대화는 복구본으로 보관한 뒤 저장합니다.'
+        : '서버 보호가 연결되지 않아 챗 세이프 복구본은 만들 수 없습니다.'}\n이 삭제를 저장할까요?`) === true;
+    } catch (_) { return false; }
+  }
   function beginRead(key) {
     const active = loading.get(key) || new Set();
     for (const other of active) other.superseded = true;
@@ -135,7 +148,11 @@ export function installStorageGuard(onChange = () => {}) {
       }
       // With a server companion, a reduction gets a bound, one-use approval token.
       if (!baseline?.revision && baseline && rows(body.chat, group).length < baseline.count) {
-        return rejected('CHAT_SHRANK', '대화가 줄어드는 저장을 막았습니다. 의도한 삭제를 확인하려면 서버 보호를 설치해 주세요.', trace);
+        if (!matchesCurrentSave(key, body, group)
+          || !confirmReduction(baseline.count, rows(body.chat, group).length, false)
+          || !matchesCurrentSave(key, body, group) || baselines.get(key) !== baseline) {
+          return rejected('CHAT_SHRANK', '메시지 삭제를 확인하지 않아 저장을 막았습니다. 기존 대화는 변경하지 않았습니다.', trace);
+        }
       }
       if (baseline?.revision) request.headers.set('X-Chat-Safe-Revision', baseline.revision);
       request.headers.set('X-Chat-Safe-Client', '1');
@@ -144,6 +161,24 @@ export function installStorageGuard(onChange = () => {}) {
     let response;
     try { response = await Reflect.apply(original, this, [request]); }
     catch (error) { readTicket?.finish(false); observe('failed', trace, 'NETWORK_ERROR', null); if (read) failed.add(key); notifyFailure('채팅 연결이 끊겼습니다. 읽기 실패 뒤의 자동 저장을 차단합니다.'); throw error; }
+    // Resolve a reduction before returning to ST. Returning the first 409 makes
+    // ST treat the user's delete as a failed save (and later reload old data).
+    // Only this exact payload is retried, once, using the server's bound token.
+    if (!read && response.status === 409) {
+      let reduction;
+      try { reduction = await response.clone().json(); } catch (_) {}
+      if (reduction?.error === 'chat_safe' && reduction.code === 'CHAT_SHRANK' && reduction.approval
+        && matchesCurrentSave(key, body, group) && baselines.get(key) === baseline
+        && confirmReduction(reduction.before, reduction.after, true)
+        && matchesCurrentSave(key, body, group) && baselines.get(key) === baseline) {
+        observe('headers', trace, response);
+        observe('failed', trace, reduction.code, response.status);
+        const approved = retryRequest.clone();
+        approved.headers.set('X-Chat-Safe-Approval', reduction.approval);
+        try { response = await Reflect.apply(original, this, [approved]); }
+        catch (error) { observe('failed', trace, 'NETWORK_ERROR', null); notifyFailure('확인한 삭제를 저장하지 못했습니다. 연결 상태를 확인해 주세요.'); throw error; }
+      }
+    }
     observe('headers', trace, response);
     const revision = response.headers.get('X-Chat-Safe-Revision');
     if (!response.ok) {
@@ -230,10 +265,13 @@ export function installStorageGuard(onChange = () => {}) {
     async approvePending() {
       const saved = pending;
       if (!saved) throw new Error('확인할 변경이 없습니다.');
-      if (currentKey(getContext()) !== saved.key || !sameMessages(getContext()?.chat, rows(saved.body.chat, saved.group))) {
+      if (!matchesCurrentSave(saved.key, saved.body, saved.group)) {
         pending = null; changed(); throw new Error('화면이나 대화가 바뀌었습니다. 이전 변경을 재전송하지 않았습니다.');
       }
-      if (!window.confirm(`메시지가 ${saved.before}개에서 ${saved.after}개로 줄어듭니다. 직접 삭제한 경우에만 확인하세요.\n기존 대화는 복구본으로 보관한 뒤 저장합니다.\n이 변경을 저장할까요?`)) return;
+      if (!confirmReduction(saved.before, saved.after, true)) return;
+      if (!matchesCurrentSave(saved.key, saved.body, saved.group)) {
+        pending = null; changed(); throw new Error('화면이나 대화가 바뀌었습니다. 이전 변경을 재전송하지 않았습니다.');
+      }
       const request = new Request(saved.request);
       request.headers.set('X-Chat-Safe-Approval', saved.approval);
       const trace = observe('start', saved.key, false, saved.group, saved.body, baselines.get(saved.key));

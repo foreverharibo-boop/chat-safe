@@ -1,7 +1,7 @@
 // Only explicit diagnostic fields leave this module. Reports never include request
 // bodies, chat text, chat filenames, identity values, revision tokens, headers or server messages.
 import { metadataRelation } from './metadata-compare.js';
-export const DIAGNOSTICS_VERSION = '1.1.5';
+export const DIAGNOSTICS_VERSION = '1.1.6';
 // Stack traces may contain hostnames, query credentials or local paths. Export
 // only same-origin SillyTavern JavaScript paths and numeric source locations.
 export function sanitizeCallers(stack, origin) {
